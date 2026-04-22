@@ -14,16 +14,14 @@
  */
 
 import assert from "assert";
-import { Curve, base_field_modulus } from "./implementation/cuzk/bls12_377";
 import { readBigIntsFromBufferLE } from "../reference/webgpu/utils";
 import { BigIntPoint, U32ArrayPoint } from "../reference/types";
 import { ShaderManager } from "./implementation/cuzk/shader_manager";
 import { G1 } from "@celo/bls12377js";
 import {
   createAffinePoint,
-  get_bigint_x_y,
-  scalarMult,
-  ZERO,
+  Curve,
+  base_field_modulus,
 } from "./implementation/cuzk/bls12_377";
 import {
   get_device,
@@ -51,6 +49,12 @@ import {
   parallel_bucket_reduction_1,
   parallel_bucket_reduction_2,
 } from "./implementation/cuzk/bpr";
+import {
+  BLS12_377_CURVE_CONFIG,
+  BN254_CURVE_CONFIG,
+  CpuPoint,
+  CurveConfig,
+} from "./implementation/cuzk/curve_config";
 
 /*
  * End-to-end implementation of the modified cuZK MSM algorithm by Lu et al,
@@ -77,9 +81,9 @@ import {
  * Global constants
  */
 const p = base_field_modulus[Curve.BLS12_377];
-const word_size = 13;
-const params = compute_misc_params(p, word_size);
+const params = compute_misc_params(p, BLS12_377_CURVE_CONFIG.wordSize);
 const num_words = params.num_words;
+const word_size = params.word_size;
 const rinv = params.rinv;
 
 export const compute_msm = async (
@@ -87,8 +91,43 @@ export const compute_msm = async (
   scalars: bigint[] | Uint32Array[] | Buffer,
   log_result = true,
   force_recompile = false,
+): Promise<{ x: bigint; y: bigint }> =>
+  compute_curve_msm(
+    baseAffinePoints,
+    scalars,
+    BLS12_377_CURVE_CONFIG,
+    log_result,
+    force_recompile,
+  );
+
+export const compute_bn254_msm = async (
+  baseAffinePoints: BigIntPoint[] | U32ArrayPoint[] | Buffer,
+  scalars: bigint[] | Uint32Array[] | Buffer,
+  log_result = true,
+  force_recompile = false,
+): Promise<{ x: bigint; y: bigint }> =>
+  compute_curve_msm(
+    baseAffinePoints,
+    scalars,
+    BN254_CURVE_CONFIG,
+    log_result,
+    force_recompile,
+  );
+
+const compute_curve_msm = async (
+  baseAffinePoints: BigIntPoint[] | U32ArrayPoint[] | Buffer,
+  scalars: bigint[] | Uint32Array[] | Buffer,
+  curveConfig: CurveConfig,
+  log_result = true,
+  force_recompile = false,
 ): Promise<{ x: bigint; y: bigint }> => {
-  const input_size = scalars.length / 32;
+  const curveParams = compute_misc_params(
+    curveConfig.baseFieldModulus,
+    curveConfig.wordSize,
+  );
+  const num_words = curveParams.num_words;
+  const rinv = curveParams.rinv;
+  const input_size = (scalars as Buffer).length / curveConfig.scalarByteLength;
 
   if (input_size === 0) {
     return { x: BigInt(0), y: BigInt(1) };
@@ -97,15 +136,17 @@ export const compute_msm = async (
   const chunk_size = input_size >= 65536 ? 16 : 4;
 
   const shaderManager = new ShaderManager(
-    word_size,
     chunk_size,
     input_size,
+    curveConfig,
     force_recompile,
   );
 
   const num_columns = 2 ** chunk_size;
   const num_rows = Math.ceil(input_size / num_columns);
-  const num_chunks_per_scalar = Math.ceil(256 / chunk_size);
+  const num_chunks_per_scalar = Math.ceil(
+    curveConfig.scalarBitLength / chunk_size,
+  );
   const num_subtasks = num_chunks_per_scalar;
 
   // Each pass must use the same GPUDevice and GPUCommandEncoder, or else
@@ -136,10 +177,12 @@ export const compute_msm = async (
       commandEncoder,
       baseAffinePoints as Buffer,
       num_words,
-      word_size,
+      curveConfig.wordSize,
       scalars as Buffer,
       num_subtasks,
       chunk_size,
+      curveConfig,
+      curveParams,
     );
 
   // Buffers to  store the SMVP result (the bucket sum). They are overwritten per iteration
@@ -287,22 +330,37 @@ export const compute_msm = async (
   // Destroy the GPU device object
   device.destroy();
 
-  const g_points_x_mont_coords = u8s_to_bigints_without_assertion(data[0], num_words, word_size);
-  const g_points_y_mont_coords = u8s_to_bigints_without_assertion(data[1], num_words, word_size);
-  const g_points_z_mont_coords = u8s_to_bigints_without_assertion(data[2], num_words, word_size);
+  const g_points_x_mont_coords = u8s_to_bigints_without_assertion(
+    data[0],
+    num_words,
+    curveConfig.wordSize,
+  );
+  const g_points_y_mont_coords = u8s_to_bigints_without_assertion(
+    data[1],
+    num_words,
+    curveConfig.wordSize,
+  );
+  const g_points_z_mont_coords = u8s_to_bigints_without_assertion(
+    data[2],
+    num_words,
+    curveConfig.wordSize,
+  );
 
-  const points: G1[] = [];
+  const points: CpuPoint[] = [];
 
   // For a small number of points, this is extremely fast in the CPU
   for (let i = 0; i < num_subtasks; i++) {
-    let point = ZERO;
+    let point = curveConfig.zero;
     for (let j = 0; j < b_workgroup_size; j++) {
-      const reduced_point = createAffinePoint(
-        (g_points_x_mont_coords[i * b_workgroup_size + j] * rinv) % p,
-        (g_points_y_mont_coords[i * b_workgroup_size + j] * rinv) % p,
-        (g_points_z_mont_coords[i * b_workgroup_size + j] * rinv) % p,
+      const reduced_point = curveConfig.createAffinePoint(
+        (g_points_x_mont_coords[i * b_workgroup_size + j] * rinv) %
+          curveConfig.baseFieldModulus,
+        (g_points_y_mont_coords[i * b_workgroup_size + j] * rinv) %
+          curveConfig.baseFieldModulus,
+        (g_points_z_mont_coords[i * b_workgroup_size + j] * rinv) %
+          curveConfig.baseFieldModulus,
       );
-      point = point.add(reduced_point);
+      point = curveConfig.addPoints(point, reduced_point);
     }
     points.push(point);
   }
@@ -313,12 +371,12 @@ export const compute_msm = async (
   // The last scalar chunk is the most significant digit (base m)
   let result = points[points.length - 1];
   for (let i = points.length - 2; i >= 0; i--) {
-    result = scalarMult(result, m);
-    result = result.add(points[i]);
+    result = curveConfig.scalarMult(result, m);
+    result = curveConfig.addPoints(result, points[i]);
   }
 
   // Convert to affine representation
-  const r = get_bigint_x_y(result.toAffine());
+  const r = curveConfig.getBigIntXY(curveConfig.toAffine(result));
   if (log_result) {
     console.log(r);
   }
@@ -399,18 +457,28 @@ export const convert_point_coords_and_decompose_shaders = async (
   scalars_buffer: Buffer,
   num_subtasks: number,
   chunk_size: number,
+  curveConfig = BLS12_377_CURVE_CONFIG,
+  curveParams = params,
   debug = false,
 ) => {
-  const r = params.r;
-  assert(num_subtasks * chunk_size === 256);
-  const input_size = scalars_buffer.length / 32;
+  const r = curveParams.r;
+  assert(num_subtasks * chunk_size === curveConfig.scalarBitLength);
+  const input_size = scalars_buffer.length / curveConfig.scalarByteLength;
+
+  assert(
+    points_buffer.length ===
+      input_size * curveConfig.coordinateByteLength * 2,
+  );
 
   // The X and Y coordiantes are arranged in points_buffer as
-  // [x * 48, y * 48, x * 48, y * 48, ...]
+  // [x, y, x, y, ...], with each coordinate using coordinateByteLength bytes.
 
-  const half_length = points_buffer.length / 2
-  const first_half_bytes = points_buffer.slice(0, half_length)
-  const second_half_bytes = points_buffer.slice(half_length, points_buffer.length)
+  const half_length = points_buffer.length / 2;
+  const first_half_bytes = points_buffer.slice(0, half_length);
+  const second_half_bytes = points_buffer.slice(
+    half_length,
+    points_buffer.length,
+  );
 
   // Input buffers
   const first_half_coords_sb = create_and_write_sb(device, first_half_bytes);
@@ -477,15 +545,18 @@ export const convert_point_coords_and_decompose_shaders = async (
     const x_coords: bigint[] = [];
     const y_coords: bigint[] = [];
 
-    const all_coords = readBigIntsFromBufferLE(points_buffer, 384);
+    const all_coords = readBigIntsFromBufferLE(
+      points_buffer,
+      curveConfig.coordinateBitLength,
+    );
     for (let i = 0; i < input_size; i++) {
       x_coords.push(all_coords[i * 2]);
       y_coords.push(all_coords[i * 2 + 1]);
     }
 
     for (let i = 0; i < input_size; i++) {
-      const expected_x = (x_coords[i] * r) % p;
-      const expected_y = (y_coords[i] * r) % p;
+      const expected_x = (x_coords[i] * r) % curveConfig.baseFieldModulus;
+      const expected_y = (y_coords[i] * r) % curveConfig.baseFieldModulus;
 
       if (
         !(
@@ -500,7 +571,10 @@ export const convert_point_coords_and_decompose_shaders = async (
     // Verify scalar chunks
     const computed_chunks = u8s_to_numbers(data[2]);
 
-    const scalars = readBigIntsFromBufferLE(scalars_buffer);
+    const scalars = readBigIntsFromBufferLE(
+      scalars_buffer,
+      curveConfig.scalarBitLength,
+    );
 
     const expected = decompose_scalars_signed(
       scalars,

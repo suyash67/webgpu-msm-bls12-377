@@ -4,6 +4,9 @@ import { readBigIntsFromBufferLE } from "./webgpu/utils";
 import { wasmMSM } from "./workers/wasmMSM";
 import * as Aleo from "@demox-labs/gpu-wasm-expose";
 
+export { wasm_compute_bn254_msm } from "./utils/bn254WasmFunctions";
+export { noble_compute_bn254_msm } from "./utils/bn254NobleFunctions";
+
 export const wasm_compute_msm = async (
   baseAffinePoints: BigIntPoint[] | U32ArrayPoint[] | Buffer,
   scalars: bigint[] | Uint32Array[] | Buffer

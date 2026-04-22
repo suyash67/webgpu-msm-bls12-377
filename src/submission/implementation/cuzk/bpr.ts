@@ -1,5 +1,5 @@
-import { G1 } from '@celo/bls12377js'
-import { scalarMult } from './bls12_377'
+import { G1 } from "@celo/bls12377js";
+import { scalarMult } from "./bls12_377";
 
 // Perform running sum in the classic fashion - one siumulated thread only
 export const running_sum_bucket_reduction = (buckets: G1[]) => {

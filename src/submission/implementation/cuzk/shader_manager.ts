@@ -1,4 +1,3 @@
-import { Curve, base_field_modulus } from "./bls12_377";
 import mustache from "mustache";
 import convert_point_coords_and_decompose_scalars from "../wgsl/cuzk/convert_point_coords_and_decompose_scalars.template.wgsl";
 import extract_word_from_bytes_le_funcs from "../wgsl/cuzk/extract_word_from_bytes_le.template.wgsl";
@@ -17,6 +16,10 @@ import {
   gen_r_limbs,
   gen_mu_limbs,
 } from "./utils";
+import {
+  BLS12_377_CURVE_CONFIG,
+  CurveConfig,
+} from "./curve_config";
 
 // A helper class which allows cuzk_gpu() to generate all the shaders it needs
 // easily. It precomputes all the necessary variables (such as the Montgomery
@@ -40,33 +43,35 @@ export class ShaderManager {
   public p_limbs: string;
   public r_limbs: string;
   public mu_limbs: string;
+  public curveConfig: CurveConfig;
   public recompile = "";
 
   constructor(
-    word_size: number,
     chunk_size: number,
     input_size: number,
+    curveConfig = BLS12_377_CURVE_CONFIG,
     force_recompile = false,
   ) {
-    this.p = base_field_modulus[Curve.BLS12_377];
-    const params = compute_misc_params(this.p, word_size);
-    this.word_size = word_size;
+    this.curveConfig = curveConfig;
+    this.p = curveConfig.baseFieldModulus;
+    const params = compute_misc_params(this.p, curveConfig.wordSize);
+    this.word_size = curveConfig.wordSize;
     this.chunk_size = chunk_size;
     this.input_size = input_size;
     this.n0 = params.n0;
     this.num_words = params.num_words;
     this.r = params.r;
     this.rinv = params.rinv;
-    this.mask = 2 ** word_size - 1;
+    this.mask = 2 ** this.word_size - 1;
     this.index_shift = 2 ** (chunk_size - 1);
-    this.two_pow_word_size = 2 ** word_size;
+    this.two_pow_word_size = 2 ** this.word_size;
     this.two_pow_chunk_size = 2 ** chunk_size;
-    this.p_limbs = gen_p_limbs(this.p, this.num_words, word_size);
-    this.r_limbs = gen_r_limbs(this.r, this.num_words, word_size);
-    this.mu_limbs = gen_mu_limbs(this.p, this.num_words, word_size);
+    this.p_limbs = gen_p_limbs(this.p, this.num_words, this.word_size);
+    this.r_limbs = gen_r_limbs(this.r, this.num_words, this.word_size);
+    this.mu_limbs = gen_mu_limbs(this.p, this.num_words, this.word_size);
     this.p_bitlength = this.p.toString(2).length;
-    this.slack = this.num_words * word_size - this.p_bitlength;
-    this.w_mask = (1 << word_size) - 1;
+    this.slack = this.num_words * this.word_size - this.p_bitlength;
+    this.w_mask = (1 << this.word_size) - 1;
 
     if (force_recompile) {
       const rand = Math.round(Math.random() * 100000000000000000) % 2 ** 32;
@@ -86,6 +91,8 @@ export class ShaderManager {
     const num_16_bit_words_per_coord = Math.ceil(
       (this.num_words * this.word_size) / 16,
     );
+    const coord_u32_words = this.curveConfig.coordinateByteLength / 4;
+    const scalar_u32_words = this.curveConfig.scalarByteLength / 4;
     const shaderCode = mustache.render(
       convert_point_coords_and_decompose_scalars,
       {
@@ -110,6 +117,10 @@ export class ShaderManager {
         chunk_size: this.chunk_size,
         input_size: this.input_size,
         num_16_bit_words_per_coord,
+        coord_u32_words,
+        coord_u32_words_mul_two: coord_u32_words * 2,
+        scalar_u32_words,
+        scalar_bitlength: this.curveConfig.scalarBitLength,
         recompile: this.recompile,
       },
       {

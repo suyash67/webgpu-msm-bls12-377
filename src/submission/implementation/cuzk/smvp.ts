@@ -48,7 +48,7 @@ export const cpu_smvp_signed = (
       let bucket_idx;
       if (h > row_idx) {
         bucket_idx = h - row_idx;
-        negate(sum);
+        sum = negate(sum);
       } else {
         bucket_idx = row_idx - h;
       }

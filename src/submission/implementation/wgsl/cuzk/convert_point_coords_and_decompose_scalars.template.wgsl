@@ -46,28 +46,20 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let INPUT_SIZE = input_size;
     let NUM_16_BIT_WORDS_PER_COORD = {{ num_16_bit_words_per_coord }}u;
 
-    // Store the x and y coordinates as byte arrays for easier indexing
-    // Problem:
-    //   x_coords contains input_size * 12 u32s
-    //   y_coords contains input_size * 12 u32s
-    // 
-    //   x_bytes needs to have 25 16-bit values stored as u32s
-    //   y_bytes needs to have 25 16-bit values stored as u32s
-
     var x_bytes: array<u32, {{ num_16_bit_words_per_coord }}>;
     var y_bytes: array<u32, {{ num_16_bit_words_per_coord }}>;
     var h = INPUT_SIZE / 2u;
 
-    for (var i = 0u; i < 12u; i ++) {
+    for (var i = 0u; i < {{ coord_u32_words }}u; i ++) {
         var x: u32;
         var y: u32;
 
         if (id < h) {
-            x = first_half[id * 24u + i];
-            y = first_half[id * 24u + i + 12u];
+            x = first_half[id * {{ coord_u32_words_mul_two }}u + i];
+            y = first_half[id * {{ coord_u32_words_mul_two }}u + i + {{ coord_u32_words }}u];
         } else {
-            x = second_half[(id - h) * 24u + i];
-            y = second_half[(id - h) * 24u + i + 12u];
+            x = second_half[(id - h) * {{ coord_u32_words_mul_two }}u + i];
+            y = second_half[(id - h) * {{ coord_u32_words_mul_two }}u + i + {{ coord_u32_words }}u];
         }
 
         x_bytes[NUM_16_BIT_WORDS_PER_COORD - 1 - (i * 2)] = x & 65535u;
@@ -80,14 +72,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // Convert the byte arrays to BigInts with word_size limbs
     var x_bigint: BigInt;
     var y_bigint: BigInt;
-    for (var i = 0u; i < NUM_WORDS - 1u; i ++) {
+    for (var i = 0u; i < NUM_WORDS; i ++) {
         x_bigint.limbs[i] = extract_word_from_coord_bytes_le(x_bytes, i, WORD_SIZE);
         y_bigint.limbs[i] = extract_word_from_coord_bytes_le(y_bytes, i, WORD_SIZE);
     }
-
-    let shift = (((NUM_WORDS * WORD_SIZE - 256u) + 16u) - WORD_SIZE);
-    x_bigint.limbs[NUM_WORDS - 1u] = x_bytes[0] >> shift;
-    y_bigint.limbs[NUM_WORDS - 1u] = y_bytes[0] >> shift;
 
     // Convert x and y coordinates to Montgomery form
     var r = get_r();
@@ -99,8 +87,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     // Decompose scalars
     var scalar_bytes: array<u32, 16>;
-    for (var i = 0u; i < 8u; i++) {
-        let s = scalars[id * 8 + i];
+    for (var i = 0u; i < {{ scalar_u32_words }}u; i++) {
+        let s = scalars[id * {{ scalar_u32_words }}u + i];
         let hi = s >> 16u;
         let lo = s & 65535u;
         scalar_bytes[15 - (i * 2)] = lo;
@@ -113,7 +101,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let offset = i * INPUT_SIZE;
         chunks_arr[i] = extract_word_from_bytes_le(scalar_bytes, i, CHUNK_SIZE);
     }
-    chunks_arr[NUM_SUBTASKS - 1] = scalar_bytes[0] >> (((NUM_SUBTASKS * CHUNK_SIZE - 256u) + 16u) - CHUNK_SIZE);
+    chunks_arr[NUM_SUBTASKS - 1] = scalar_bytes[0] >> (((NUM_SUBTASKS * CHUNK_SIZE - {{ scalar_bitlength }}u) + 16u) - CHUNK_SIZE);
 
     // Iterate through chunks_arr to compute the signed indices
     let l = {{ num_columns }}u;
