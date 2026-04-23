@@ -2,24 +2,20 @@
 // WASM BN254 MSM baseline via ffjavascript (wasmcurves under the hood).
 // Used by the benchmark UI to compare against the WebGPU BN254 path.
 
-import { buildBn128 } from "ffjavascript";
 import { readBigIntsFromBufferLE } from "../webgpu/utils";
 import { BigIntPoint, U32ArrayPoint } from "../types";
 
+// Lazy dynamic import — ffjavascript's WASM compile (~3 MB) only runs on
+// first click of the ffjavascript BN254 row, not on page load. That init
+// cost shows up in the first run's timing; re-run to get steady-state.
 let bn128Promise: Promise<any> | null = null;
 
 const getBn128 = async () => {
   if (!bn128Promise) {
-    bn128Promise = buildBn128(true);
+    bn128Promise = import("ffjavascript").then((m) => m.buildBn128(true));
   }
   return bn128Promise;
 };
-
-// Eagerly warm the WASM module so the first benchmark run is not dominated by
-// one-off init cost.
-if (typeof window !== "undefined") {
-  void getBn128();
-}
 
 export const wasm_compute_bn254_msm = async (
   baseAffinePoints: BigIntPoint[] | U32ArrayPoint[] | Buffer,

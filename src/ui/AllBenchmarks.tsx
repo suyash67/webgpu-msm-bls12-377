@@ -7,12 +7,13 @@ import {
   wasm_compute_bls12_377_msm,
   wasm_compute_bn254_msm,
   noble_compute_bn254_msm,
+  wasm_compute_bn254_msm_bb_st,
+  wasm_compute_bn254_msm_bb_mt,
 } from '../reference/reference';
 import { compute_msm, compute_bn254_msm } from '../submission/submission';
 import CSVExportButton from './CSVExportButton';
 import { TestCaseDropDown } from './TestCaseDropDown';
 import { PowersTestCase, TestCase, loadTestCase } from '../test-data/testCases';
-import { bn254 } from '@noble/curves/bn254';
 //import { full_benchmarks } from '../submission/miscellaneous/full_benchmarks'
 
 type Curve = 'bls12_377' | 'bn254';
@@ -120,35 +121,53 @@ export const AllBenchmarks: React.FC = () => {
     }
 
     async function generateBn254Inputs() {
-      // Single fixed base (BN254 generator) repeated, mirroring the BLS12-377 path.
-      const base = bn254.ProjectivePoint.BASE.toAffine();
-      const x = base.x;
-      const y = base.y;
-      const point: BigIntPoint = { x, y, z: BigInt(1) };
-      const newPoints = Array(inputSize).fill(point);
-      setBaseAffineBigIntPoints(newPoints);
-      const newU32Points = newPoints.map((point) => ({
-        x: bigIntToU32Array(point.x, 256),
-        y: bigIntToU32Array(point.y, 256),
-        z: bigIntToU32Array(point.z, 256),
-      }));
-      setU32Points(newU32Points);
+      // Fixtures live under public/test-data/bn254/ and contain random
+      // linearly-independent points r_i*G, random Fr scalars, and a
+      // precomputed expectedResult = sum(s_i * P_i). Generate new sizes with:
+      //   node scripts/generate_bn254_fixture.mjs <N>
+      // Browser-side generation was removed because it crashed on M4 at 2^16
+      // and because repeated-generator inputs break bb's pippenger_unsafe.
+      const url = `/test-data/bn254/fixture-${inputSize}.json`;
+      let fixture: {
+        points: { x: string; y: string }[];
+        scalars: string[];
+        expectedResult: { x: string; y: string };
+      };
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`fetch ${url} → ${res.status}`);
+        fixture = await res.json();
+      } catch (e) {
+        console.error(
+          `[bn254] no fixture for N=${inputSize} at ${url}. ` +
+            `Generate with: node scripts/generate_bn254_fixture.mjs ${inputSize}`,
+          e,
+        );
+        return;
+      }
 
+      const newPoints: BigIntPoint[] = fixture.points.map((p) => ({
+        x: BigInt(p.x),
+        y: BigInt(p.y),
+        z: BigInt(1),
+      }));
+      const newScalars: bigint[] = fixture.scalars.map((s) => BigInt(s));
+
+      setBaseAffineBigIntPoints(newPoints);
       const xyArray: bigint[] = [];
       newPoints.forEach((p) => {
         xyArray.push(p.x);
         xyArray.push(p.y);
       });
-      const pointsBufferLE = bigIntsToBufferLE(xyArray, 256);
-      setBufferPoints(pointsBufferLE);
+      setBufferPoints(bigIntsToBufferLE(xyArray, 256));
 
-      const n = bn254.CURVE.n;
-      const newScalars = generateRandomFields(inputSize).map((s) => s % n);
       setBigIntScalars(newScalars);
-      const newU32Scalars = newScalars.map((scalar) => bigIntToU32Array(scalar));
-      setU32Scalars(newU32Scalars);
-      const scalarBuffer = bigIntsToBufferLE(newScalars, 256);
-      setBufferScalars(scalarBuffer);
+      setBufferScalars(bigIntsToBufferLE(newScalars, 256));
+
+      setExpectedResult({
+        x: BigInt(fixture.expectedResult.x),
+        y: BigInt(fixture.expectedResult.y),
+      });
     }
 
     if (curve === 'bls12_377') {
@@ -247,6 +266,24 @@ export const AllBenchmarks: React.FC = () => {
             scalars={bufferScalars}
             expectedResult={expectedResult}
             msmFunc={wasm_compute_bn254_msm}
+            postResult={postResult}
+          />
+          <Benchmark
+            name={'Barretenberg Wasm: BN254 (single-thread)'}
+            disabled={disabledBenchmark}
+            baseAffinePoints={bufferPoints}
+            scalars={bufferScalars}
+            expectedResult={expectedResult}
+            msmFunc={wasm_compute_bn254_msm_bb_st}
+            postResult={postResult}
+          />
+          <Benchmark
+            name={'Barretenberg Wasm: BN254 (multi-thread)'}
+            disabled={disabledBenchmark}
+            baseAffinePoints={bufferPoints}
+            scalars={bufferScalars}
+            expectedResult={expectedResult}
+            msmFunc={wasm_compute_bn254_msm_bb_mt}
             postResult={postResult}
           />
           <Benchmark

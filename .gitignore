@@ -1,6 +1,9 @@
 /dist
 # See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
 
+# benchmark fixtures — regenerate with `node scripts/generate_bn254_fixture.mjs 65536`
+/public/test-data/bn254/
+
 # dependencies
 /node_modules
 /.pnp

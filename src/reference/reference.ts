@@ -6,6 +6,10 @@ import * as Aleo from "@demox-labs/gpu-wasm-expose";
 
 export { wasm_compute_bn254_msm } from "./utils/bn254WasmFunctions";
 export { noble_compute_bn254_msm } from "./utils/bn254NobleFunctions";
+export {
+  wasm_compute_bn254_msm_bb_st,
+  wasm_compute_bn254_msm_bb_mt,
+} from "./utils/bn254BarretenbergFunctions";
 
 export const wasm_compute_msm = async (
   baseAffinePoints: BigIntPoint[] | U32ArrayPoint[] | Buffer,

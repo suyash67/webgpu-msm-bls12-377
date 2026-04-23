@@ -14,6 +14,7 @@
     "generatePointsTestFile": "ts-node --project ts-config-utility.json ./src/test-data/createRandomAffinePoints.ts"
   },
   "dependencies": {
+    "@aztec/bb.js": "file:/mnt/user-data/suyash/dc-ap-mar26/barretenberg/ts",
     "@celo/bls12377js": "^0.1.1",
     "@demox-labs/gpu-wasm-expose": "^0.3.25",
     "@headlessui/react": "^1.7.16",

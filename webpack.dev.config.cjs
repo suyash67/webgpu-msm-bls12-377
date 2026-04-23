@@ -88,7 +88,10 @@ const config = {
       "Cross-Origin-Embedder-Policy": "require-corp",
       "Cross-Origin-Opener-Policy": "same-origin",
     },
-    static: path.join(__dirname, "build"),
+    static: [
+      path.join(__dirname, "build"),
+      path.join(__dirname, "public"),
+    ],
     historyApiFallback: true,
     port: 4040,
     open: false,
