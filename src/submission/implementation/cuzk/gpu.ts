@@ -158,6 +158,15 @@ export const execute_pipeline = async (
   num_y_workgroups = 1,
   num_z_workgroups = 1,
 ) => {
+  // Hard guard: dispatching with a zero workgroup dimension is undefined
+  // behaviour in WebGPU and on Apple Silicon Metal has been observed to wedge
+  // the entire GPU context (machine-level freeze requiring reboot). Fail loud
+  // instead of silently crashing the user's computer.
+  if (num_x_workgroups === 0 || num_y_workgroups === 0 || num_z_workgroups === 0) {
+    throw new Error(
+      `execute_pipeline: refusing zero-dim dispatch (${num_x_workgroups}, ${num_y_workgroups}, ${num_z_workgroups}). This MSM pipeline is not calibrated for the current input size.`,
+    );
+  }
   const passEncoder = commandEncoder.beginComputePass();
   passEncoder.setPipeline(computePipeline);
   passEncoder.setBindGroup(0, bindGroup);

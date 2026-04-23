@@ -72,10 +72,18 @@ export const bigIntsToBufferLE = (bigInts: bigint[], bigIntSize = 256): Buffer =
 };
 
 export const readBigIntsFromBufferLE = (buffer: Buffer, bigIntSize = 256): bigint[] => {
-  const totalBigInts = buffer.length / (bigIntSize / 8);
+  // IMPORTANT: buffer.slice() returns a view (shared memory), and
+  // Buffer.reverse() reverses in place. A previous version called .reverse()
+  // directly on the view, which permanently mutated the caller's buffer and
+  // broke any subsequent MSM run that consumed the same bufferPoints/
+  // bufferScalars. Copy the slice before reversing to keep this function pure.
+  const byteLen = bigIntSize / 8;
+  const totalBigInts = buffer.length / byteLen;
   const bigInts: bigint[] = [];
   for (let i = 0; i < totalBigInts; i++) {
-    const singleBigIntBuffer = buffer.slice(i * (bigIntSize / 8), (i + 1) * (bigIntSize / 8));
+    const singleBigIntBuffer = Buffer.from(
+      buffer.slice(i * byteLen, (i + 1) * byteLen),
+    );
     const bigIntBufferString = singleBigIntBuffer.reverse().toString('hex');
     const singleBigInt = BigInt('0x' + bigIntBufferString);
     bigInts.push(singleBigInt);
