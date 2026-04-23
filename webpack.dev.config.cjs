@@ -57,7 +57,7 @@ const config = {
       Buffer: ['buffer', 'Buffer'],
     }),
     new HtmlWebpackPlugin({
-      template: "public/index.html",
+      template: "src/index.html",
     }),
     new webpack.HotModuleReplacementPlugin(),
     new ForkTsCheckerWebpackPlugin({
@@ -71,6 +71,7 @@ const config = {
         {
           from: path.resolve(__dirname, 'public/test-data'),
           to: path.resolve(__dirname, 'dist/test-data'),
+          noErrorOnMissing: true,
         }
       ]
     }),
