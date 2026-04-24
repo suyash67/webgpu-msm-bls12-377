@@ -144,7 +144,7 @@ const smvp_jacobian = (
 };
 
 // BPR stage 1: m = running sum, g = partial windowsum, per thread.
-// Mirrors parallel_bucket_reduction_1 in bpr.ts + bpr.template.wgsl stage_1.
+// Mirrors parallel_bucket_reduction_1 in bpr.ts + bpr_bn254.template.wgsl stage_1.
 const bpr1_jacobian = (
   buckets: Jac[],
   num_threads: number,

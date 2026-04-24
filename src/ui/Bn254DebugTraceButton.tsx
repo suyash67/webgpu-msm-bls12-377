@@ -276,7 +276,7 @@ const diffTrace = (
 
   // ---- Stage 3b: BPR stage 1 also writes `m` to bucket_sum[idx] per
   // thread. Check that m against expected, using the same idx formula as
-  // the shader (see bpr.template.wgsl stage_1).
+  // the shader (see bpr_bn254.template.wgsl stage_1).
   let bpr1MOk = true;
   for (let t = 0; t < kThreads; t++) {
     const mIdx = t === 0 ? 0 : (bpr_workgroup_size - t) * buckets_per_thread;

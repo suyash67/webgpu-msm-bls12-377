@@ -11,7 +11,8 @@ import montgomery_product_funcs from "../wgsl/montgomery/mont_pro_product.templa
 import transpose_serial_shader from "../wgsl/cuzk/transpose_serial.wgsl";
 import smvp_bls12_377_shader from "../wgsl/cuzk/smvp_bls12_377.template.wgsl";
 import smvp_bn254_shader from "../wgsl/cuzk/smvp_bn254.template.wgsl";
-import bpr_shader from "../wgsl/cuzk/bpr.template.wgsl";
+import bpr_bls12_377_shader from "../wgsl/cuzk/bpr_bls12_377.template.wgsl";
+import bpr_bn254_shader from "../wgsl/cuzk/bpr_bn254.template.wgsl";
 import {
   compute_misc_params,
   gen_p_limbs,
@@ -197,6 +198,14 @@ export class ShaderManager {
   }
 
   public gen_bpr_shader(workgroup_size: number, capture_debug = false) {
+    // BN254 BPR is a fork of the BLS12-377 one. The BN254 fork uses
+    // short-Weierstrass Jacobian with an inline add-2007-bl in stage_2 and
+    // calls add_points_no_collision inside double_and_add. BLS12-377 stays
+    // on projective with the function-call add_points path.
+    const bpr_shader =
+      this.curveConfig.id === "bn254"
+        ? bpr_bn254_shader
+        : bpr_bls12_377_shader;
     const shaderCode = mustache.render(
       bpr_shader,
       {

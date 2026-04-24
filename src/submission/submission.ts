@@ -149,7 +149,7 @@ export type DebugTraceDump = {
     // Per-thread intermediates from the inline add-2007-bl formula in
     // stage_2 (subtask 0 only). 8 BigInts per thread, indexed as
     // debug_capture[thread_id * 8 + k] with k as documented in
-    // bpr.template.wgsl.
+    // bpr_bn254.template.wgsl.
     debug_capture?: Uint8Array;
   };
   // Pipeline parameters so the caller can decode the buffers correctly.
