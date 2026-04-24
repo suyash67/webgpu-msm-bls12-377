@@ -298,3 +298,88 @@ export class Profiler {
     return out;
   }
 }
+
+/**
+ * CPU-side per-phase timer using `performance.now()`.
+ *
+ * The GPU `Profiler` above measures time inside compute passes, but a
+ * significant fraction of per-MSM wall time lives on the CPU side:
+ * shader compile, buffer upload (`writeBuffer`), encoder finalisation,
+ * `mapAsync` readback, and the JS bigint Horner at the end. Without
+ * CPU-side phase-level timing it is impossible to tell whether a
+ * speed-up should come from the compute shaders, the host driver, or
+ * the post-processing.
+ *
+ * Usage:
+ *   const t = new CpuTimer();
+ *   t.mark("upload_begin"); ... t.mark("upload_end");
+ *   t.phase("upload", "upload_begin", "upload_end");
+ *   t.report();   // prints a table
+ */
+export class CpuTimer {
+  private readonly enabled: boolean;
+  private readonly marks = new Map<string, number>();
+  private readonly phases: { label: string; ms: number }[] = [];
+  private readonly wall_start: number;
+
+  constructor(enabled = true) {
+    this.enabled = enabled;
+    this.wall_start = performance.now();
+  }
+
+  mark(name: string): void {
+    if (!this.enabled) return;
+    this.marks.set(name, performance.now());
+  }
+
+  // Record a phase between two previously-set marks. Both marks must exist.
+  phase(label: string, begin: string, end: string): void {
+    if (!this.enabled) return;
+    const b = this.marks.get(begin);
+    const e = this.marks.get(end);
+    if (b === undefined || e === undefined) return;
+    this.phases.push({ label, ms: e - b });
+  }
+
+  // Record a phase from a single start mark to "now".
+  phaseFrom(label: string, begin: string): void {
+    if (!this.enabled) return;
+    const b = this.marks.get(begin);
+    if (b === undefined) return;
+    this.phases.push({ label, ms: performance.now() - b });
+  }
+
+  // Convenience: time the execution of an async function and record it.
+  async time<T>(label: string, fn: () => Promise<T>): Promise<T> {
+    if (!this.enabled) return fn();
+    const t0 = performance.now();
+    const out = await fn();
+    this.phases.push({ label, ms: performance.now() - t0 });
+    return out;
+  }
+
+  // Convenience: sync variant.
+  timeSync<T>(label: string, fn: () => T): T {
+    if (!this.enabled) return fn();
+    const t0 = performance.now();
+    const out = fn();
+    this.phases.push({ label, ms: performance.now() - t0 });
+    return out;
+  }
+
+  // Accumulate a sub-phase onto an existing label (useful when a phase
+  // fires multiple times in a loop and we want the sum, not each call).
+  accumulate(label: string, ms: number): void {
+    if (!this.enabled) return;
+    const existing = this.phases.find((p) => p.label === label);
+    if (existing) existing.ms += ms;
+    else this.phases.push({ label, ms });
+  }
+
+  report(): { phases: { label: string; ms: number }[]; total_wall_ms: number } {
+    return {
+      phases: this.phases.slice(),
+      total_wall_ms: performance.now() - this.wall_start,
+    };
+  }
+}

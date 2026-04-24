@@ -34,6 +34,7 @@ import {
   read_from_gpu,
   execute_pipeline,
   Profiler,
+  CpuTimer,
 } from "./implementation/cuzk/gpu";
 import {
   u8s_to_bigints,
@@ -210,6 +211,13 @@ const compute_curve_msm = async (
     return { x: BigInt(0), y: BigInt(1) };
   }
 
+  // CPU-side per-phase timer. Orthogonal to the GPU `Profiler` below (which
+  // times the interior of each compute pass). Together they let us tell
+  // whether a given MSM call's wall time is limited by CPU host work,
+  // transfer, compile, or GPU compute.
+  const cpu_timer = new CpuTimer(log_result);
+  cpu_timer.mark("setup_begin");
+
   const chunk_size = input_size >= 65536 ? 16 : 4;
 
   const shaderManager = new ShaderManager(
@@ -228,7 +236,9 @@ const compute_curve_msm = async (
 
   // Each pass must use the same GPUDevice and GPUCommandEncoder, or else
   // storage buffers can't be reused across compute passes
+  cpu_timer.mark("device_begin");
   const device = await get_device();
+  cpu_timer.phaseFrom("device_acquire", "device_begin");
 
   // Create single command encoder for device
   const commandEncoder = device.createCommandEncoder();
@@ -270,6 +280,7 @@ const compute_curve_msm = async (
 
   // Convert the affine points to Montgomery form and decompose the scalars
   // using a single shader
+  cpu_timer.mark("convert_host_begin");
   const { point_x_sb, point_y_sb, scalar_chunks_sb } =
     await convert_point_coords_and_decompose_shaders(
       c_shader,
@@ -287,7 +298,9 @@ const compute_curve_msm = async (
       curveParams,
       false,
       profiler.stage("convert_points"),
+      cpu_timer,
     );
+  cpu_timer.phaseFrom("convert_host_total", "convert_host_begin");
 
   if (debug_trace) {
     const dx = mkStaging(point_x_sb.size);
@@ -305,6 +318,7 @@ const compute_curve_msm = async (
   const bucket_sum_z_sb = create_sb(device, bucket_sum_coord_bytelength);
 
   // Transpose
+  cpu_timer.mark("transpose_host_begin");
   const transpose_shader = shaderManager.gen_transpose_shader(num_subtasks);
   const { all_csc_col_ptr_sb, all_csc_val_idxs_sb } = await transpose_gpu(
     transpose_shader,
@@ -317,7 +331,9 @@ const compute_curve_msm = async (
     scalar_chunks_sb,
     false,
     profiler.stage("transpose"),
+    cpu_timer,
   );
+  cpu_timer.phaseFrom("transpose_host_total", "transpose_host_begin");
 
   // Calculate the number of workgroups for the SMVP stage
   const half_num_columns = num_columns / 2;
@@ -347,6 +363,7 @@ const compute_curve_msm = async (
   // The more powerful the GPU, the higher this number can be.
   const num_subtask_chunk_size = 4;
 
+  cpu_timer.mark("smvp_host_begin");
   const smvp_shader = shaderManager.gen_smvp_shader(
     s_workgroup_size,
     num_columns,
@@ -379,8 +396,10 @@ const compute_curve_msm = async (
       bucket_sum_z_sb,
       false,
       profiler.stage(`smvp[offset=${offset}]`),
+      cpu_timer,
     );
   }
+  cpu_timer.phaseFrom("smvp_host_total", "smvp_host_begin");
 
   if (debug_trace) {
     const bx = mkStaging(bucket_sum_x_sb.size);
@@ -412,6 +431,7 @@ const compute_curve_msm = async (
   // BigInts per thread to it. Both stage_1 and stage_2 pipelines must use
   // a bind group layout that includes this binding because they share the
   // shader source. Stage_1 just declares it (no writes).
+  cpu_timer.mark("bpr_host_begin");
   const bpr_shader = shaderManager.gen_bpr_shader(
     b_workgroup_size,
     /* capture_debug */ !!debug_trace,
@@ -439,6 +459,7 @@ const compute_curve_msm = async (
       false,
       profiler.stage(`bpr_1[subtask=${subtask_idx}]`),
       debug_capture_sb,
+      cpu_timer,
     );
   }
 
@@ -482,8 +503,10 @@ const compute_curve_msm = async (
       false,
       profiler.stage(`bpr_2[subtask=${subtask_idx}]`),
       debug_capture_sb,
+      cpu_timer,
     );
   }
+  cpu_timer.phaseFrom("bpr_host_total", "bpr_host_begin");
 
   if (debug_trace && debug_capture_sb) {
     const gx = mkStaging(g_points_x_sb.size);
@@ -503,11 +526,13 @@ const compute_curve_msm = async (
   profiler.resolve(commandEncoder);
 
   // Map results back from GPU
+  cpu_timer.mark("readback_begin");
   const data = await read_from_gpu(device, commandEncoder, [
     g_points_x_sb,
     g_points_y_sb,
     g_points_z_sb,
   ]);
+  cpu_timer.phaseFrom("readback_total", "readback_begin");
 
   // Read profiling timings and log a per-stage breakdown before we destroy
   // the device. Must run after submit() inside read_from_gpu but before
@@ -575,6 +600,7 @@ const compute_curve_msm = async (
   // Destroy the GPU device object
   device.destroy();
 
+  cpu_timer.mark("cpu_horner_begin");
   const g_points_x_mont_coords = u8s_to_bigints_without_assertion(
     data[0],
     num_words,
@@ -635,11 +661,37 @@ const compute_curve_msm = async (
 
   // Convert to affine representation
   const r = curveConfig.getBigIntXY(curveConfig.toAffine(result));
+  cpu_timer.phaseFrom("cpu_horner_total", "cpu_horner_begin");
+
   if (log_result) {
+    const cpu_report = cpu_timer.report();
+    log_cpu_phase_report(cpu_report, curveConfig.id, input_size);
     console.log(r);
   }
 
   return r;
+};
+
+// Print CPU-side per-phase timing report alongside the GPU timestamp
+// breakdown. Makes it explicit which portion of per-MSM wall time is CPU
+// host work vs inside compute passes.
+const log_cpu_phase_report = (
+  report: { phases: { label: string; ms: number }[]; total_wall_ms: number },
+  curveId: string,
+  input_size: number,
+): void => {
+  console.log(`[cpu-phases] curve=${curveId} N=${input_size}`);
+  let accounted = 0;
+  for (const { label, ms } of report.phases) {
+    console.log(`  ${label.padEnd(24)} ${ms.toFixed(2)} ms`);
+    accounted += ms;
+  }
+  console.log(
+    `  ${"wall (total)".padEnd(24)} ${report.total_wall_ms.toFixed(2)} ms`,
+  );
+  console.log(
+    `  ${"accounted".padEnd(24)} ${accounted.toFixed(2)} ms (phases may overlap / nest)`,
+  );
 };
 
 // Group per-pass timings by stage family (everything before the first `[`)
@@ -744,6 +796,7 @@ export const convert_point_coords_and_decompose_shaders = async (
   curveParams = params,
   debug = false,
   timestampWrites?: GPUComputePassTimestampWrites,
+  cpu_timer?: CpuTimer,
 ) => {
   const r = curveParams.r;
   assert(num_subtasks * chunk_size === curveConfig.scalarBitLength);
@@ -757,17 +810,21 @@ export const convert_point_coords_and_decompose_shaders = async (
   // The X and Y coordiantes are arranged in points_buffer as
   // [x, y, x, y, ...], with each coordinate using coordinateByteLength bytes.
 
+  cpu_timer?.mark("split_begin");
   const half_length = points_buffer.length / 2;
   const first_half_bytes = points_buffer.slice(0, half_length);
   const second_half_bytes = points_buffer.slice(
     half_length,
     points_buffer.length,
   );
+  cpu_timer?.phaseFrom("split_host_copy", "split_begin");
 
   // Input buffers
+  cpu_timer?.mark("upload_begin");
   const first_half_coords_sb = create_and_write_sb(device, first_half_bytes);
   const second_half_coords_sb = create_and_write_sb(device, second_half_bytes);
   const scalars_sb = create_and_write_sb(device, scalars_buffer);
+  cpu_timer?.phaseFrom("upload_inputs", "upload_begin");
 
   // Output buffers
   const point_x_sb = create_sb(device, input_size * num_words * 4);
@@ -797,12 +854,14 @@ export const convert_point_coords_and_decompose_shaders = async (
     params_ub,
   ]);
 
+  cpu_timer?.mark("compile_begin");
   const computePipeline = await create_compute_pipeline(
     device,
     [bindGroupLayout],
     shaderCode,
     "main",
   );
+  cpu_timer?.phaseFrom("compile_convert_shader", "compile_begin");
 
   execute_pipeline(
     commandEncoder,
@@ -897,6 +956,7 @@ export const transpose_gpu = async (
   scalar_chunks_sb: GPUBuffer,
   debug = false,
   timestampWrites?: GPUComputePassTimestampWrites,
+  cpu_timer?: CpuTimer,
 ): Promise<{
   all_csc_col_ptr_sb: GPUBuffer;
   all_csc_val_idxs_sb: GPUBuffer;
@@ -953,12 +1013,14 @@ export const transpose_gpu = async (
   const num_x_workgroups = 1;
   const num_y_workgroups = 1;
 
+  cpu_timer?.mark("compile_begin_t");
   const computePipeline = await create_compute_pipeline(
     device,
     [bindGroupLayout],
     shaderCode,
     "main",
   );
+  cpu_timer?.phaseFrom("compile_transpose_shader", "compile_begin_t");
 
   execute_pipeline(
     commandEncoder,
@@ -1032,6 +1094,7 @@ export const smvp_gpu = async (
   bucket_sum_z_sb: GPUBuffer,
   debug = false,
   timestampWrites?: GPUComputePassTimestampWrites,
+  cpu_timer?: CpuTimer,
 ) => {
   const num_words = params.num_words;
   const word_size = params.word_size;
@@ -1066,12 +1129,14 @@ export const smvp_gpu = async (
     params_ub,
   ]);
 
+  const _compile_t0 = performance.now();
   const computePipeline = await create_compute_pipeline(
     device,
     [bindGroupLayout],
     shaderCode,
     "main",
   );
+  cpu_timer?.accumulate("compile_smvp_shader", performance.now() - _compile_t0);
 
   execute_pipeline(
     commandEncoder,
@@ -1184,6 +1249,7 @@ const bpr_1 = async (
   debug = false,
   timestampWrites?: GPUComputePassTimestampWrites,
   debug_capture_sb?: GPUBuffer,
+  cpu_timer?: CpuTimer,
 ) => {
   let original_bucket_sum_x_sb;
   let original_bucket_sum_y_sb;
@@ -1239,12 +1305,14 @@ const bpr_1 = async (
     : [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub],
   );
 
+  const _b1_compile_t0 = performance.now();
   const computePipeline = await create_compute_pipeline(
     device,
     [bindGroupLayout],
     shaderCode,
     "stage_1",
   );
+  cpu_timer?.accumulate("compile_bpr1_shader", performance.now() - _b1_compile_t0);
 
   const num_threads = num_x_workgroups * workgroup_size;
   const num_y_workgroups = 1;
@@ -1391,6 +1459,7 @@ const bpr_2 = async (
   debug = false,
   timestampWrites?: GPUComputePassTimestampWrites,
   debug_capture_sb?: GPUBuffer,
+  cpu_timer?: CpuTimer,
 ) => {
   // Parameters as a uniform buffer
   const params_bytes = numbers_to_u8s_for_gpu([
@@ -1410,12 +1479,14 @@ const bpr_2 = async (
     : [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub],
   );
 
+  const _b2_compile_t0 = performance.now();
   const computePipeline = await create_compute_pipeline(
     device,
     [bindGroupLayout],
     shaderCode,
     "stage_2",
   );
+  cpu_timer?.accumulate("compile_bpr2_shader", performance.now() - _b2_compile_t0);
 
   const num_threads = num_x_workgroups * workgroup_size;
   const num_y_workgroups = 1;
