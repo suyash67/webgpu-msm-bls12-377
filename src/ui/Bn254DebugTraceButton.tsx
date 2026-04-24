@@ -114,7 +114,7 @@ export const Bn254DebugTraceButton: React.FC<Props> = ({
     setLog([]);
     try {
       pushLog('[debug] invoking compute_bn254_msm_debug_trace…');
-      const { x, y, trace } = await compute_bn254_msm_debug_trace(
+      const { x, trace } = await compute_bn254_msm_debug_trace(
         bufferPoints,
         bufferScalars,
         false,
@@ -160,7 +160,6 @@ const diffTrace = (
   } = trace;
   const h = num_columns / 2;
   const curveParams = compute_misc_params(BN254_BASE_FIELD, word_size);
-  const R = curveParams.r;
   const rinv = curveParams.rinv;
 
   pushLog(`[debug] params: N=${input_size} c=${chunk_size} num_columns=${num_columns} num_subtasks=${num_subtasks} num_words=${num_words} word_size=${word_size} bpr_wg=${bpr_workgroup_size}`);
@@ -485,8 +484,12 @@ const diffTrace = (
       } else {
         const aff = jacToAffine(gpuG2);
         const key = aff.infinity ? 'inf' : `${aff.x.toString()}|${aff.y.toString()}`;
-        if (!dupBuckets.has(key)) dupBuckets.set(key, []);
-        dupBuckets.get(key)!.push(t);
+        let bucket = dupBuckets.get(key);
+        if (!bucket) {
+          bucket = [];
+          dupBuckets.set(key, bucket);
+        }
+        bucket.push(t);
       }
       if (sampleMismatches.length < 5) sampleMismatches.push(t);
     }

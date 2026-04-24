@@ -27,8 +27,10 @@ export const AllBenchmarks: React.FC = () => {
   const [inputSizeDisabled, setInputSizeDisabled] = useState(false);
   const [baseAffineBigIntPoints, setBaseAffineBigIntPoints] = useState<BigIntPoint[]>([]);
   const [bigIntScalars, setBigIntScalars] = useState<bigint[]>([]);
-  const [u32Points, setU32Points] = useState<U32ArrayPoint[]>([]);
-  const [u32Scalars, setU32Scalars] = useState<Uint32Array[]>([]);
+  // Setters are still called (legacy plumbing keeps state populated), but the
+  // values themselves aren't read anywhere in this component.
+  const [, setU32Points] = useState<U32ArrayPoint[]>([]);
+  const [, setU32Scalars] = useState<Uint32Array[]>([]);
   const [bufferPoints, setBufferPoints] = useState<Buffer>(Buffer.alloc(0));
   const [bufferScalars, setBufferScalars] = useState<Buffer>(Buffer.alloc(0));
   const [expectedResult, setExpectedResult] = useState<{x: bigint, y: bigint} | null>(null);

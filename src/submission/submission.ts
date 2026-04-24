@@ -485,15 +485,15 @@ const compute_curve_msm = async (
     );
   }
 
-  if (debug_trace) {
+  if (debug_trace && debug_capture_sb) {
     const gx = mkStaging(g_points_x_sb.size);
     const gy = mkStaging(g_points_y_sb.size);
     const gz = mkStaging(g_points_z_sb.size);
     copyToStaging(g_points_x_sb, gx);
     copyToStaging(g_points_y_sb, gy);
     copyToStaging(g_points_z_sb, gz);
-    const dbg = mkStaging(debug_capture_sb!.size);
-    copyToStaging(debug_capture_sb!, dbg);
+    const dbg = mkStaging(debug_capture_sb.size);
+    copyToStaging(debug_capture_sb, dbg);
     debug_stagings.bpr2 = { g_x: gx, g_y: gy, g_z: gz, debug_capture: dbg };
   }
 

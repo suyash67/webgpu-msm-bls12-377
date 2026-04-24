@@ -17,10 +17,8 @@
 
 import {
   BN254_BASE_FIELD,
-  BN254_SCALAR_FIELD,
   Bn254Point,
   addBn254Points,
-  doubleBn254Point,
   scalarMultBn254Point,
   negateBn254Point,
 } from "../../implementation/cuzk/bn254";
@@ -207,7 +205,7 @@ const runBn254CuzkPipeline = (
   params: PipelineParams,
 ): PipelineTrace => {
   const input_size = points_aff.length;
-  const { chunk_size, bpr_workgroup_size: _wg } = params;
+  const { chunk_size } = params;
   const num_columns = 1 << chunk_size;
   const num_subtasks = Math.ceil(256 / chunk_size);
 
@@ -341,24 +339,6 @@ const expectedBucketSums = (
     out.push(buckets);
   }
   return out;
-};
-
-// Expected per-subtask sum: Σ_{b=0}^{h-1} b · bucket[b]. This is the value
-// each subtask contributes to the Horner chain. (Note: thread 0's "signed =
-// -half" contributions are folded into bucket[0] *already*, so the standard
-// weighted sum gives the right answer — because "-half * point" = "half *
-// (-point)", and we stored (-point) in bucket[0] already. Wait, that's off
-// by a factor; see comment in test body — we just validate end-to-end
-// against direct MSM, and use stage-by-stage for narrowing the bug.)
-const expectedSubtaskSum = (
-  buckets: Bn254Point[],
-): Bn254Point => {
-  let sum: Bn254Point = { x: 0n, y: 1n, infinity: true };
-  for (let b = 1; b < buckets.length; b++) {
-    const contrib = scalarMultBn254Point(buckets[b], BigInt(b));
-    sum = addBn254Points(sum, contrib);
-  }
-  return sum;
 };
 
 // Direct MSM: Σ sᵢ·Pᵢ. Ground truth.

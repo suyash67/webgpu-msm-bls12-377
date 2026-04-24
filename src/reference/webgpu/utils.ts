@@ -1,5 +1,4 @@
 import { ALEO_FIELD_MODULUS } from "../params/AleoConstants";
-import { BigIntPoint } from "../types";
 
 export interface gpuU32Inputs {
   u32Inputs: Uint32Array;

@@ -669,7 +669,7 @@ describe("BN254 Jacobian formulas (JS mirror of ec_bn254.template.wgsl)", () => 
         const signed: number[] = [];
         let carry = 0;
         for (let w = 0; w < numWindows; w++) {
-          let d = raw[w] + carry;
+          const d = raw[w] + carry;
           if (d >= half) {
             signed.push(d - numBuckets);
             carry = 1;
