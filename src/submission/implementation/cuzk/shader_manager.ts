@@ -156,11 +156,6 @@ export class ShaderManager {
   // faster on the SMVP bucket inner loop.
   private ec_funcs_for_curve(): string {
     if (this.curveConfig.id === "bn254") {
-      // Temporary load-time marker so we can verify the browser is running
-      // the new Jacobian path and not a cached bundle. Remove once stable.
-      console.log(
-        "[shader_manager] BN254 -> ec_bn254 (v23-FIX: Z3 chain moved to right after H is born — bypasses Tint reusing H's slot; original EFD math preserved verbatim)",
-      );
       return ec_bn254_funcs;
     }
     return ec_bls12_377_funcs;

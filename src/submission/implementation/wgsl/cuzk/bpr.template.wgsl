@@ -32,10 +32,10 @@ var<uniform> params: vec3<u32>;
 //   k=1: g.z
 //   k=2: sm.x  (output of double_and_add)
 //   k=3: sm.z
-//   k=4: X3_out (after if/else, captured from outer scope)  v22b
-//   k=5: Y3_out (after if/else, captured from outer scope)  v22b
-//   k=6: Z3_out captured at the computation site (inside else) v23
-//   k=7: Z3_out captured OUTSIDE the if/else (final value)
+//   k=4: X3_out (read from outer scope after the if/else)
+//   k=5: Y3_out (read from outer scope after the if/else)
+//   k=6: Z3_out read inside the formula-else branch at the computation site
+//   k=7: Z3_out read outside the if/else (final value written to g_points_z[t])
 @group(0) @binding(7)
 var<storage, read_write> debug_capture: array<BigInt>;
 {{/capture_debug}}
@@ -55,14 +55,13 @@ fn get_paf() -> Point {
 /// This double-and-add code is adapted from the ZPrize test harness:
 /// https://github.com/demox-labs/webgpu-msm/blob/main/src/reference/webgpu/wgsl/Curve.ts#L78.
 //
-// DIAGNOSTIC v20: inner call swapped from add_points -> add_points_no_collision.
-// Hypothesis: with double_point alternating between calls, add_points's inner
-// `bigint_eq(&U1,&U2) && bigint_eq(&S1,&S2)` may spuriously fire on Dawn/Metal
-// after temp = double_point(temp) clobbers some shared register/local state,
-// taking the double_point(p1) branch and producing 2*result instead of
-// result+temp. add_points_no_collision lacks that fallback. The first iteration
-// (paf + temp) still hits the is_zero(p1.z) prologue both ways, so behavior
-// matches except in the formula path.
+// Inner add uses add_points_no_collision (not add_points). On Dawn/Metal the
+// general add_points's `bigint_eq(&U1,&U2) && bigint_eq(&S1,&S2)` collision
+// check was firing spuriously after `temp = double_point(temp)` ran on a prior
+// iteration, routing into the double_point(p1) fallback and producing 2*result
+// instead of result+temp. double_and_add starts from identity and adds distinct
+// points each iteration, so the collision branch is mathematically unreachable
+// here; dropping it sidesteps the codegen trap.
 fn double_and_add(point: Point, scalar: u32) -> Point {
     /// Set result to the point at infinity.
     var result: Point = get_paf();
@@ -104,11 +103,9 @@ fn load_g_point(t: u32) -> Point {
     );
 }
 
-// DIAGNOSTIC v18 helper — symmetric to load_g_point. Writing back through a
-// function call makes `p` a fresh function-parameter copy of the struct, so
-// any caller-side struct-slot quirk (which appears to drop Z when reading
-// `add_points`'s return value into a caller `let g_new` then accessing
-// `.z`) is bypassed.
+// Symmetric helper to load_g_point. Currently unused — the inline stage_2
+// formula writes g_points_*[t] directly. Kept available for future call-sites
+// that need to dodge caller-side struct-slot quirks on Dawn/Metal.
 fn store_g_point(t: u32, p: Point) {
     g_points_x[t] = p.x;
     g_points_y[t] = p.y;
@@ -211,15 +208,12 @@ fn stage_2(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let s = buckets_per_thread * (num_threads_per_subtask - (thread_id % num_threads_per_subtask) - 1u);
     let sm: Point = double_and_add(m, s);
 
-    // FIX (v19): inline the add-2007-bl formula directly here instead of
-    // calling add_points(g, sm). v7-v18 established that on Dawn/Metal,
-    // add_points's return slot loses the Z3 field when the call site is
-    // stage_2's top-level body — the formula computes the right (X3,Y3,Z3)
-    // and X3/Y3 reach the caller, but Z3 reads as 0 at every workaround
-    // tried (var-result + field-assign return, fresh `let g_new` capture,
-    // var-reassign to g, store-via-helper, separate `let new_z`). Inlining
-    // skips the function-return mechanism entirely; X3, Y3, Z3 are local
-    // vars in stage_2 itself and go straight to g_points_*.
+    // The add-2007-bl formula is inlined here (rather than calling
+    // add_points(g, sm)) because on Dawn/Metal the function-return slot for
+    // a Point loses its Z field at this call-site — multiple return-shape
+    // workarounds were tried and all dropped Z. Inlining sidesteps the
+    // function-return mechanism; X3, Y3, Z3 live in function-scope vars and
+    // are written to g_points_*[t] directly after the if/else.
     var X3_out: BigInt;
     var Y3_out: BigInt;
     var Z3_out: BigInt;
@@ -247,9 +241,6 @@ fn stage_2(@builtin(global_invocation_id) global_id: vec3<u32>) {
         var U1 = montgomery_product(&X1, &Z2Z2);
         var U2 = montgomery_product(&X2, &Z1Z1);
 
-        // v22b: slots 4 and 5 repurposed to capture X3_out/Y3_out from the
-        // outer scope (see below). Z1Z1/U1 already verified correct in 256/256.
-
         var Y1Z2 = montgomery_product(&Y1, &Z2);
         var S1 = montgomery_product(&Y1Z2, &Z2Z2);
         var Y2Z1 = montgomery_product(&Y2, &Z1);
@@ -263,14 +254,14 @@ fn stage_2(@builtin(global_invocation_id) global_id: vec3<u32>) {
             var H = fr_sub(&U2, &U1);
             var S2mS1 = fr_sub(&S2, &S1);
 
-            // v23 FIX: compute Z3 RIGHT HERE while H, Z1, Z2, Z1Z1, Z2Z2 are
-            // all still alive. v22d proved H was 0 at the bottom of the else
-            // branch — Tint was reusing H's slot for one of the many locals
-            // (twoH, I, J, r, V, r_sq, twoV, VmX3, rVX, S1J, twoS1J) that
-            // get declared between H's last "inner" use and the Z3 chain.
-            // By computing Z3 up here, H only needs to live through 5 more
-            // operations before its last use. The original 5-line Z3 chain
-            // below is moved verbatim — no math or logic changes.
+            // Z3 is computed here, immediately after H is born, NOT at the
+            // tail of the formula where add-2007-bl normally places it. On
+            // Dawn/Metal, Tint's register allocator was reusing H's storage
+            // slot for one of the ~8 BigInt locals that get declared between
+            // H's last inner-formula use and the original Z3 site, causing
+            // the Z3 multiply to read H = 0. Computing Z3 up-front keeps H's
+            // live range short. Math is unchanged: the EFD trick
+            // Z3 = ((Z1+Z2)^2 - Z1Z1 - Z2Z2) * H.
             var ZpZ = fr_add(&Z1, &Z2);
             var ZpZ_sq = montgomery_product(&ZpZ, &ZpZ);
             var zsum = fr_sub(&ZpZ_sq, &Z1Z1);
@@ -278,9 +269,8 @@ fn stage_2(@builtin(global_invocation_id) global_id: vec3<u32>) {
             Z3_out = montgomery_product(&zsum, &H);
 
             {{#capture_debug}}
-            // v23: capture Z3_out at the computation site. If this matches
-            // REF (row.expected.Z), the fix worked here. Slot 7 (outer) tells
-            // us if the value persists across the branch boundary.
+            // Z3_out at the computation site. Slot 7 captures the same var
+            // outside the if/else and verifies it persists across the boundary.
             debug_capture[thread_id * 8u + 6u] = Z3_out;
             {{/capture_debug}}
 
@@ -309,10 +299,7 @@ fn stage_2(@builtin(global_invocation_id) global_id: vec3<u32>) {
     g_points_z[t] = Z3_out;
 
     {{#capture_debug}}
-    // v22b: outer-scope reads of formula-else outputs. If X3/Y3 match REF but
-    // Z3=0, then ONLY Z3_out's store is being eliminated by codegen (it's the
-    // last outer-var write in the else branch). If X3/Y3 are also wrong, the
-    // entire else-branch outer-var writeback is broken.
+    // Final values of the formula outputs, read from outer scope.
     debug_capture[thread_id * 8u + 4u] = X3_out;
     debug_capture[thread_id * 8u + 5u] = Y3_out;
     debug_capture[thread_id * 8u + 7u] = Z3_out;

@@ -495,9 +495,9 @@ const diffTrace = (
   // from the inline formula and find the FIRST divergent value vs JS ref.
   // Layout (8 BigInts per thread):
   //   k=0 g.x   k=1 g.z   k=2 sm.x  k=3 sm.z
-  //   k=4 X3_out k=5 Y3_out  (outer-scope reads)
-  //   k=6 Z3@site (Z3_out at the computation site — expect row.expected.Z)  v23
-  //   k=7 Z3_out  (outer-scope read — expect row.expected.Z)
+  //   k=4 X3_out k=5 Y3_out  (outer-scope reads of final formula outputs)
+  //   k=6 Z3@site  (Z3_out at the computation site inside the formula-else branch)
+  //   k=7 Z3_out   (outer-scope read, i.e. final value written to g_points_z[t])
   if (bpr2.debug_capture) {
     const dbg = bpr2.debug_capture;
     const stride = num_words * 4;
@@ -532,12 +532,10 @@ const diffTrace = (
         const U1 = fmul(refG.X, Z2Z2);
         const U2 = fmul(refSM.X, Z1Z1);
         const H = fsub(U2, U1);
-        // v22b: slots 4/5 are X3_out/Y3_out (full formula result, NOT mod-Z3)
+        // Slots 4/5/6/7 all expect the final formula outputs; slot 6 is the
+        // mid-branch capture of Z3 and should match slot 7 (the outer read).
         ref[4] = row.expected.X;
         ref[5] = row.expected.Y;
-        // v23: both slots expect the real Z3 (row.expected.Z) — the probe
-        // `Z3_out = H` is gone and the real `2*Z1*Z2*H` chain (via EFD form)
-        // runs right after H is born.
         ref[6] = row.expected.Z;
         ref[7] = row.expected.Z;
       }
@@ -579,7 +577,6 @@ const diffTrace = (
       const H = fsub(U2, U1);
       const ref: Record<number, bigint> = {
         0: row.g_input.X, 1: row.g_input.Z, 2: row.sm_expected.X, 3: row.sm_expected.Z,
-        // v23: slots 6 and 7 both expect row.expected.Z (real chain restored).
         4: row.expected.X, 5: row.expected.Y, 6: row.expected.Z, 7: row.expected.Z,
       };
       let anyMismatch = false;
