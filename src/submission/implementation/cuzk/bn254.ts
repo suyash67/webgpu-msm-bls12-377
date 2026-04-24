@@ -99,6 +99,123 @@ export const createBn254AffinePointFromJacobian = (
   };
 };
 
+/**
+ * Jacobian point representation: (X : Y : Z) with affine = (X/Z^2, Y/Z^3).
+ * Identity has Z == 0.
+ *
+ * Used by the post-GPU-readback Horner loop in submission.ts to avoid the
+ * 4096 modular inversions per MSM call that the original affine path
+ * required (one per Jacobian→affine conversion, plus one per affine add).
+ * Keeping the entire CPU side of the MSM in Jacobian drops that to a
+ * single inversion at the very end.
+ */
+export type Bn254Jacobian = {
+  x: bigint;
+  y: bigint;
+  z: bigint;
+};
+
+export const BN254_JACOBIAN_ZERO: Bn254Jacobian = {
+  x: BigInt(0),
+  y: BigInt(1),
+  z: BigInt(0),
+};
+
+// EFD: g1p/auto-shortw-jacobian-0/doubling/dbl-2009-l (a = 0). 2M + 5S.
+export const doubleBn254Jacobian = (p: Bn254Jacobian): Bn254Jacobian => {
+  if (p.z === BigInt(0)) return p;
+  const { x: X, y: Y, z: Z } = p;
+
+  const A = mod(X * X);
+  const B = mod(Y * Y);
+  const C = mod(B * B);
+
+  const XpB = X + B;
+  const D = mod(BigInt(2) * mod(mod(XpB * XpB) - A - C));
+  const E = BigInt(3) * A;
+  const F = mod(E * E);
+
+  const X3 = mod(F - BigInt(2) * D);
+  const Y3 = mod(E * mod(D - X3) - BigInt(8) * C);
+  const Z3 = mod(BigInt(2) * Y * Z);
+
+  return { x: X3, y: Y3, z: Z3 };
+};
+
+// EFD: g1p/auto-shortw-jacobian-0/addition/add-2007-bl. 11M + 5S. NOT
+// strongly unified — hits (0,0,0) when p1 == p2, so we fall back to
+// double_point on collision.
+export const addBn254Jacobian = (
+  p1: Bn254Jacobian,
+  p2: Bn254Jacobian,
+): Bn254Jacobian => {
+  if (p1.z === BigInt(0)) return p2;
+  if (p2.z === BigInt(0)) return p1;
+
+  const { x: X1, y: Y1, z: Z1 } = p1;
+  const { x: X2, y: Y2, z: Z2 } = p2;
+
+  const Z1Z1 = mod(Z1 * Z1);
+  const Z2Z2 = mod(Z2 * Z2);
+  const U1 = mod(X1 * Z2Z2);
+  const U2 = mod(X2 * Z1Z1);
+  const S1 = mod(mod(Y1 * Z2) * Z2Z2);
+  const S2 = mod(mod(Y2 * Z1) * Z1Z1);
+
+  // Collision: affine-X match iff U1 == U2. Affine-Y match iff S1 == S2.
+  if (U1 === U2) {
+    if (S1 === S2) return doubleBn254Jacobian(p1);
+    return BN254_JACOBIAN_ZERO;
+  }
+
+  const H = mod(U2 - U1);
+  const twoH = BigInt(2) * H;
+  const I = mod(twoH * twoH);
+  const J = mod(H * I);
+  const r = mod(BigInt(2) * mod(S2 - S1));
+  const V = mod(U1 * I);
+
+  const X3 = mod(mod(r * r) - J - BigInt(2) * V);
+  const Y3 = mod(mod(r * mod(V - X3)) - BigInt(2) * mod(S1 * J));
+  const ZpZ = Z1 + Z2;
+  const Z3 = mod(mod(mod(ZpZ * ZpZ) - Z1Z1 - Z2Z2) * H);
+
+  return { x: X3, y: Y3, z: Z3 };
+};
+
+// Scalar multiplication on Jacobian points (double-and-add). Used in the
+// CPU-side Horner combine over T subtask sums — T is small (≤ 16 in the
+// BN254 pipeline), so this ends up being ≤ 16 × 128 point operations.
+export const scalarMultBn254Jacobian = (
+  p: Bn254Jacobian,
+  k: bigint,
+): Bn254Jacobian => {
+  let result = BN254_JACOBIAN_ZERO;
+  let addend = p;
+  let remaining = k;
+  while (remaining > BigInt(0)) {
+    if ((remaining & BigInt(1)) === BigInt(1)) {
+      result = addBn254Jacobian(result, addend);
+    }
+    addend = doubleBn254Jacobian(addend);
+    remaining >>= BigInt(1);
+  }
+  return result;
+};
+
+// Jacobian → affine. One modular inversion (amortised across as many
+// adds as you piled up before calling this).
+export const toAffineBn254Jacobian = (p: Bn254Jacobian): Bn254Point => {
+  if (p.z === BigInt(0)) return BN254_ZERO;
+  const zInv = modInverse(p.z);
+  const zInv2 = mod(zInv * zInv);
+  const zInv3 = mod(zInv2 * zInv);
+  return {
+    x: mod(p.x * zInv2),
+    y: mod(p.y * zInv3),
+  };
+};
+
 export const isBn254Zero = (point: Bn254Point): boolean =>
   point.infinity === true;
 
