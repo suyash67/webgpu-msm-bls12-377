@@ -36,6 +36,7 @@ import {
   Profiler,
   CpuTimer,
 } from "./implementation/cuzk/gpu";
+import { GpuContext } from "./implementation/cuzk/gpu_context";
 import {
   u8s_to_bigints,
   u8s_to_numbers,
@@ -116,6 +117,80 @@ export const compute_bn254_msm = async (
     log_result,
     force_recompile,
   );
+
+/**
+ * BN254 MSM with a caller-provided persistent GPU context. Reuses the
+ * device, compiled pipelines, and template-substituted shader strings
+ * across calls — a major win for Honk/chonk-style workloads that issue
+ * 20–50 MSMs per proof against the same SRS.
+ *
+ * The context must outlive all MSM calls that use it; destroy it via
+ * `context.destroy()` when the page/proof is done.
+ */
+export const compute_bn254_msm_with_context = async (
+  context: GpuContext,
+  baseAffinePoints: BigIntPoint[] | U32ArrayPoint[] | Buffer,
+  scalars: bigint[] | Uint32Array[] | Buffer,
+  log_result = true,
+): Promise<{ x: bigint; y: bigint }> =>
+  compute_curve_msm(
+    baseAffinePoints,
+    scalars,
+    BN254_CURVE_CONFIG,
+    log_result,
+    false,
+    undefined,
+    context,
+  );
+
+export { GpuContext };
+
+/**
+ * Compile (or fetch from cache) a compute pipeline.
+ *
+ * Without a context, this is `create_compute_pipeline` plus a matching
+ * bind-group-layout construction — identical to the legacy inline
+ * sequence. With a context, the `(shaderCode, entryPoint, bindLayoutKey)`
+ * triple is used as the cache key; repeated calls for the same
+ * configuration skip both `createShaderModule` and
+ * `createComputePipelineAsync` and return the cached pipeline + layout.
+ *
+ * The bind-group layout must still be reused across calls — WebGPU
+ * requires bind groups created with the same layout object as the
+ * pipeline was built with. The cache stores both.
+ */
+const compile_pipeline_cached = async (
+  device: GPUDevice,
+  bindLayoutTypes: Array<"storage" | "read-only-storage" | "uniform">,
+  shaderCode: string,
+  entryPoint: string,
+  context: GpuContext | undefined,
+  cacheKey: string,
+): Promise<{
+  pipeline: GPUComputePipeline;
+  bindGroupLayout: GPUBindGroupLayout;
+}> => {
+  if (context === undefined) {
+    const bindGroupLayout = create_bind_group_layout(device, bindLayoutTypes);
+    const pipeline = await create_compute_pipeline(
+      device,
+      [bindGroupLayout],
+      shaderCode,
+      entryPoint,
+    );
+    return { pipeline, bindGroupLayout };
+  }
+  return context.getOrCreatePipeline(cacheKey, async () => {
+    const bindGroupLayout = create_bind_group_layout(device, bindLayoutTypes);
+    const pipeline = await create_compute_pipeline(
+      device,
+      [bindGroupLayout],
+      shaderCode,
+      entryPoint,
+    );
+    return { pipeline, bindGroupLayout };
+  });
+};
 
 // Intermediate Montgomery-form buffers captured during compute_curve_msm
 // when debug_trace is enabled. Each Uint8Array is the raw byte buffer
@@ -198,6 +273,14 @@ const compute_curve_msm = async (
   // buffers into mapped staging buffers and populate this object before
   // returning. See DebugTraceDump for the schema.
   debug_trace?: Partial<DebugTraceDump>,
+  // Optional persistent GPU context. When set:
+  //   - No `get_device()` call; reuse the context's device.
+  //   - No `device.destroy()` on exit; the context owns the device.
+  //   - Shader pipelines are looked up in the context's pipeline cache
+  //     and only compiled on first use.
+  // When null/undefined (legacy path), the function creates a device,
+  // runs the pipeline once, and destroys the device on exit.
+  context?: GpuContext,
 ): Promise<{ x: bigint; y: bigint }> => {
   const curveParams = compute_misc_params(
     curveConfig.baseFieldModulus,
@@ -220,12 +303,14 @@ const compute_curve_msm = async (
 
   const chunk_size = input_size >= 65536 ? 16 : 4;
 
-  const shaderManager = new ShaderManager(
-    chunk_size,
-    input_size,
-    curveConfig,
-    force_recompile,
-  );
+  // When a persistent context is supplied, reuse its ShaderManager cache
+  // (template Mustache substitution is deterministic per config) and its
+  // device. Otherwise, create a fresh ShaderManager every call — identical
+  // to the pre-context behaviour.
+  const shaderManager =
+    context !== undefined
+      ? context.getShaderManager(curveConfig, chunk_size, input_size)
+      : new ShaderManager(chunk_size, input_size, curveConfig, force_recompile);
 
   const num_columns = 2 ** chunk_size;
   const num_rows = Math.ceil(input_size / num_columns);
@@ -237,7 +322,7 @@ const compute_curve_msm = async (
   // Each pass must use the same GPUDevice and GPUCommandEncoder, or else
   // storage buffers can't be reused across compute passes
   cpu_timer.mark("device_begin");
-  const device = await get_device();
+  const device = context !== undefined ? context.device : await get_device();
   cpu_timer.phaseFrom("device_acquire", "device_begin");
 
   // Create single command encoder for device
@@ -299,6 +384,7 @@ const compute_curve_msm = async (
       false,
       profiler.stage("convert_points"),
       cpu_timer,
+      context,
     );
   cpu_timer.phaseFrom("convert_host_total", "convert_host_begin");
 
@@ -332,6 +418,9 @@ const compute_curve_msm = async (
     false,
     profiler.stage("transpose"),
     cpu_timer,
+    context,
+    curveConfig.id,
+    chunk_size,
   );
   cpu_timer.phaseFrom("transpose_host_total", "transpose_host_begin");
 
@@ -397,6 +486,9 @@ const compute_curve_msm = async (
       false,
       profiler.stage(`smvp[offset=${offset}]`),
       cpu_timer,
+      context,
+      curveConfig.id,
+      s_workgroup_size,
     );
   }
   cpu_timer.phaseFrom("smvp_host_total", "smvp_host_begin");
@@ -460,6 +552,8 @@ const compute_curve_msm = async (
       profiler.stage(`bpr_1[subtask=${subtask_idx}]`),
       debug_capture_sb,
       cpu_timer,
+      context,
+      curveConfig.id,
     );
   }
 
@@ -504,6 +598,8 @@ const compute_curve_msm = async (
       profiler.stage(`bpr_2[subtask=${subtask_idx}]`),
       debug_capture_sb,
       cpu_timer,
+      context,
+      curveConfig.id,
     );
   }
   cpu_timer.phaseFrom("bpr_host_total", "bpr_host_begin");
@@ -597,8 +693,12 @@ const compute_curve_msm = async (
     };
   }
 
-  // Destroy the GPU device object
-  device.destroy();
+  // Destroy the GPU device object — only when we own it. If the caller
+  // supplied a persistent context, they own the lifecycle; destroying
+  // here would invalidate their cached pipelines and buffers.
+  if (context === undefined) {
+    device.destroy();
+  }
 
   cpu_timer.mark("cpu_horner_begin");
   const g_points_x_mont_coords = u8s_to_bigints_without_assertion(
@@ -797,6 +897,7 @@ export const convert_point_coords_and_decompose_shaders = async (
   debug = false,
   timestampWrites?: GPUComputePassTimestampWrites,
   cpu_timer?: CpuTimer,
+  context?: GpuContext,
 ) => {
   const r = curveParams.r;
   assert(num_subtasks * chunk_size === curveConfig.scalarBitLength);
@@ -835,15 +936,26 @@ export const convert_point_coords_and_decompose_shaders = async (
   const params_bytes = numbers_to_u8s_for_gpu([input_size]);
   const params_ub = create_and_write_ub(device, params_bytes);
 
-  const bindGroupLayout = create_bind_group_layout(device, [
-    "read-only-storage",
-    "read-only-storage",
-    "read-only-storage",
-    "storage",
-    "storage",
-    "storage",
-    "uniform",
-  ]);
+  cpu_timer?.mark("compile_begin");
+  const { pipeline: computePipeline, bindGroupLayout } =
+    await compile_pipeline_cached(
+      device,
+      [
+        "read-only-storage",
+        "read-only-storage",
+        "read-only-storage",
+        "storage",
+        "storage",
+        "storage",
+        "uniform",
+      ],
+      shaderCode,
+      "main",
+      context,
+      `${curveConfig.id}:convert:${num_x_workgroups}:${num_y_workgroups}:${chunk_size}:${input_size}:${num_subtasks}`,
+    );
+  cpu_timer?.phaseFrom("compile_convert_shader", "compile_begin");
+
   const bindGroup = create_bind_group(device, bindGroupLayout, [
     first_half_coords_sb,
     second_half_coords_sb,
@@ -853,15 +965,6 @@ export const convert_point_coords_and_decompose_shaders = async (
     scalar_chunks_sb,
     params_ub,
   ]);
-
-  cpu_timer?.mark("compile_begin");
-  const computePipeline = await create_compute_pipeline(
-    device,
-    [bindGroupLayout],
-    shaderCode,
-    "main",
-  );
-  cpu_timer?.phaseFrom("compile_convert_shader", "compile_begin");
 
   execute_pipeline(
     commandEncoder,
@@ -957,6 +1060,9 @@ export const transpose_gpu = async (
   debug = false,
   timestampWrites?: GPUComputePassTimestampWrites,
   cpu_timer?: CpuTimer,
+  context?: GpuContext,
+  curveId?: string,
+  chunk_size?: number,
 ): Promise<{
   all_csc_col_ptr_sb: GPUBuffer;
   all_csc_val_idxs_sb: GPUBuffer;
@@ -994,13 +1100,26 @@ export const transpose_gpu = async (
   ]);
   const params_ub = create_and_write_ub(device, params_bytes);
 
-  const bindGroupLayout = create_bind_group_layout(device, [
-    "read-only-storage",
-    "storage",
-    "storage",
-    "storage",
-    "uniform",
-  ]);
+  const num_x_workgroups = 1;
+  const num_y_workgroups = 1;
+
+  cpu_timer?.mark("compile_begin_t");
+  const { pipeline: computePipeline, bindGroupLayout } =
+    await compile_pipeline_cached(
+      device,
+      [
+        "read-only-storage",
+        "storage",
+        "storage",
+        "storage",
+        "uniform",
+      ],
+      shaderCode,
+      "main",
+      context,
+      `${curveId ?? "x"}:transpose:${chunk_size ?? 0}:${num_subtasks}:${input_size}`,
+    );
+  cpu_timer?.phaseFrom("compile_transpose_shader", "compile_begin_t");
 
   const bindGroup = create_bind_group(device, bindGroupLayout, [
     scalar_chunks_sb,
@@ -1009,18 +1128,6 @@ export const transpose_gpu = async (
     all_curr_sb,
     params_ub,
   ]);
-
-  const num_x_workgroups = 1;
-  const num_y_workgroups = 1;
-
-  cpu_timer?.mark("compile_begin_t");
-  const computePipeline = await create_compute_pipeline(
-    device,
-    [bindGroupLayout],
-    shaderCode,
-    "main",
-  );
-  cpu_timer?.phaseFrom("compile_transpose_shader", "compile_begin_t");
 
   execute_pipeline(
     commandEncoder,
@@ -1095,6 +1202,9 @@ export const smvp_gpu = async (
   debug = false,
   timestampWrites?: GPUComputePassTimestampWrites,
   cpu_timer?: CpuTimer,
+  context?: GpuContext,
+  curveId?: string,
+  workgroup_size?: number,
 ) => {
   const num_words = params.num_words;
   const word_size = params.word_size;
@@ -1107,16 +1217,26 @@ export const smvp_gpu = async (
   ]);
   const params_ub = create_and_write_ub(device, params_bytes);
 
-  const bindGroupLayout = create_bind_group_layout(device, [
-    "read-only-storage",
-    "read-only-storage",
-    "read-only-storage",
-    "read-only-storage",
-    "storage",
-    "storage",
-    "storage",
-    "uniform",
-  ]);
+  const _compile_t0 = performance.now();
+  const { pipeline: computePipeline, bindGroupLayout } =
+    await compile_pipeline_cached(
+      device,
+      [
+        "read-only-storage",
+        "read-only-storage",
+        "read-only-storage",
+        "read-only-storage",
+        "storage",
+        "storage",
+        "storage",
+        "uniform",
+      ],
+      shaderCode,
+      "main",
+      context,
+      `${curveId ?? "x"}:smvp:${workgroup_size ?? 0}:${num_csr_cols}:${input_size}`,
+    );
+  cpu_timer?.accumulate("compile_smvp_shader", performance.now() - _compile_t0);
 
   const bindGroup = create_bind_group(device, bindGroupLayout, [
     all_csc_col_ptr_sb,
@@ -1128,15 +1248,6 @@ export const smvp_gpu = async (
     bucket_sum_z_sb,
     params_ub,
   ]);
-
-  const _compile_t0 = performance.now();
-  const computePipeline = await create_compute_pipeline(
-    device,
-    [bindGroupLayout],
-    shaderCode,
-    "main",
-  );
-  cpu_timer?.accumulate("compile_smvp_shader", performance.now() - _compile_t0);
 
   execute_pipeline(
     commandEncoder,
@@ -1250,6 +1361,8 @@ const bpr_1 = async (
   timestampWrites?: GPUComputePassTimestampWrites,
   debug_capture_sb?: GPUBuffer,
   cpu_timer?: CpuTimer,
+  context?: GpuContext,
+  curveId?: string,
 ) => {
   let original_bucket_sum_x_sb;
   let original_bucket_sum_y_sb;
@@ -1294,25 +1407,29 @@ const bpr_1 = async (
   // capture_debug Mustache flag, which adds @binding(7) for debug_capture.
   // Both pipelines (stage_1 and stage_2) must include it in their bind
   // group layout because they share the shader source.
-  const bindGroupLayout = create_bind_group_layout(
-    device,
+  const bindLayoutTypes: Array<"storage" | "uniform" | "read-only-storage"> =
     debug_capture_sb
       ? ["storage", "storage", "storage", "storage", "storage", "storage", "uniform", "storage"]
-      : ["storage", "storage", "storage", "storage", "storage", "storage", "uniform"],
-  );
+      : ["storage", "storage", "storage", "storage", "storage", "storage", "uniform"];
+
+  const _b1_compile_t0 = performance.now();
+  const { pipeline: computePipeline, bindGroupLayout } =
+    await compile_pipeline_cached(
+      device,
+      bindLayoutTypes,
+      shaderCode,
+      "stage_1",
+      // Debug-capture variant compiles a different shader (Mustache flag),
+      // so keys must not collide with the non-debug one.
+      context,
+      `${curveId ?? "x"}:bpr1:${workgroup_size}:${num_columns}:${debug_capture_sb ? "dbg" : "nodbg"}`,
+    );
+  cpu_timer?.accumulate("compile_bpr1_shader", performance.now() - _b1_compile_t0);
+
   const bindGroup = create_bind_group(device, bindGroupLayout, debug_capture_sb
     ? [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub, debug_capture_sb]
     : [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub],
   );
-
-  const _b1_compile_t0 = performance.now();
-  const computePipeline = await create_compute_pipeline(
-    device,
-    [bindGroupLayout],
-    shaderCode,
-    "stage_1",
-  );
-  cpu_timer?.accumulate("compile_bpr1_shader", performance.now() - _b1_compile_t0);
 
   const num_threads = num_x_workgroups * workgroup_size;
   const num_y_workgroups = 1;
@@ -1460,6 +1577,8 @@ const bpr_2 = async (
   timestampWrites?: GPUComputePassTimestampWrites,
   debug_capture_sb?: GPUBuffer,
   cpu_timer?: CpuTimer,
+  context?: GpuContext,
+  curveId?: string,
 ) => {
   // Parameters as a uniform buffer
   const params_bytes = numbers_to_u8s_for_gpu([
@@ -1467,26 +1586,27 @@ const bpr_2 = async (
   ]);
   const params_ub = create_and_write_ub(device, params_bytes);
 
-  const bindGroupLayout = create_bind_group_layout(
-    device,
+  const bindLayoutTypes: Array<"storage" | "uniform" | "read-only-storage"> =
     debug_capture_sb
       ? ["storage", "storage", "storage", "storage", "storage", "storage", "uniform", "storage"]
-      : ["storage", "storage", "storage", "storage", "storage", "storage", "uniform"],
-  );
+      : ["storage", "storage", "storage", "storage", "storage", "storage", "uniform"];
+
+  const _b2_compile_t0 = performance.now();
+  const { pipeline: computePipeline, bindGroupLayout } =
+    await compile_pipeline_cached(
+      device,
+      bindLayoutTypes,
+      shaderCode,
+      "stage_2",
+      context,
+      `${curveId ?? "x"}:bpr2:${workgroup_size}:${num_columns}:${debug_capture_sb ? "dbg" : "nodbg"}`,
+    );
+  cpu_timer?.accumulate("compile_bpr2_shader", performance.now() - _b2_compile_t0);
 
   const bindGroup = create_bind_group(device, bindGroupLayout, debug_capture_sb
     ? [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub, debug_capture_sb]
     : [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub],
   );
-
-  const _b2_compile_t0 = performance.now();
-  const computePipeline = await create_compute_pipeline(
-    device,
-    [bindGroupLayout],
-    shaderCode,
-    "stage_2",
-  );
-  cpu_timer?.accumulate("compile_bpr2_shader", performance.now() - _b2_compile_t0);
 
   const num_threads = num_x_workgroups * workgroup_size;
   const num_y_workgroups = 1;
