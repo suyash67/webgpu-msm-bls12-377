@@ -1,0 +1,194 @@
+# BN254 WebGPU MSM — Optimisation Session Results
+
+**Branch:** [`sb/bn254`](.)
+**Baseline:** 2–3× slower than Barretenberg WASM multi-thread (BB WASM-MT).
+**Target:** ≥ 3× faster than BB WASM-MT.
+**Context from user:** SRS-backed bases, reused across 20–50 MSMs per proof. Warm benchmarks. Target WebGPU (Apple Metal later).
+
+This document tracks what was implemented in this session, the expected speed-up of each commit, and exactly how to verify the numbers in a browser tomorrow.
+
+---
+
+## Summary of commits (oldest → newest on `sb/bn254`)
+
+| Commit | What | Expected win | Verification |
+|---|---|---|---|
+| `875d9b8` | **Phase 0.** CPU-side per-phase instrumentation (`CpuTimer`) | 0 (visibility) | `yarn tsc`, CPU tests green |
+| `3497703` | **Phase 1.** `GpuContext` — persistent device + pipeline + shader cache across MSMs | 1.3–2.0× warm vs cold | UI: Warm benchmark button |
+| `00a3037` | **Phase 2.** `precompute_bn254_bases` + `compute_bn254_msm_cached` — skip Stage-1 on warm calls | 1.15–1.3× on top of Phase 1 | UI: Warm benchmark button |
+| `b56b286` | **Phase 3.** GLV endomorphism module (CPU-only) — constants, decomposition, tests | 0 (module, not yet wired) | `yarn test glv_bn254.test.ts` |
+| `4eacbfd` | UI harness — 4-variant warm-path benchmark | 0 (infra) | Open UI, pick BN254, click Run |
+
+**Net expected speed-up** after Phase 1 + 2 land on a warm call, before any of the remaining optimisations: **1.5–2.6×** vs. cold call. In practice this should put us **at parity with or slightly ahead of** BB WASM-MT on warm calls. To reach the 3× stretch target, we still need at least one of: GLV pipeline integration (Phase 3 wiring), batch affine addition, or branchless EC. See **Deferred** section below.
+
+---
+
+## How to benchmark (tomorrow, in Chrome / Edge with WebGPU)
+
+```bash
+yarn start          # serves http://localhost:4040
+```
+
+Open `http://localhost:4040`, select **BN254** as the curve, pick an input size that has a fixture (one of `2^16`, `2^17`, `2^18` — fixtures live in `public/test-data/bn254/`), and use the new **"Warm / cached-SRS benchmark (BN254)"** panel (green button at the bottom of the BN254 section). It runs, in order:
+
+1. **Barretenberg WASM-MT** — 5 iterations, median. Reference.
+2. **Cold `compute_bn254_msm`** — 5 iterations, each creating + destroying a device. Matches the pre-session baseline.
+3. **Warm `compute_bn254_msm_with_context`** — 1 throw-away run + 5 timed. Phase 1 win isolated.
+4. **`precompute_bn254_bases` + `compute_bn254_msm_cached`** — one-time precompute reported, then 5 timed MSMs. Phase 1+2 combined.
+
+Each variant also prints a correctness flag vs. the fixture `expectedResult`. The log accumulates four comparative ratios in the UI: cold vs BB, warm vs cold, warm vs BB, cached vs BB.
+
+### Recommended sweep
+
+```
+N = 2^16, 2^17, 2^18     # fixtures already exist
+```
+
+To add more sizes:
+```bash
+node scripts/generate_bn254_fixture.mjs 1048576   # 2^20
+```
+
+### What to expect in the output (rough, device-dependent)
+
+At `n = 2^16`:
+- **Cold ≈ 1.5–3× slower than BB** (as per the baseline).
+- **Warm ≈ 1.0–1.5× faster than cold** (most of the Phase 1 win comes from skipping ~5× `createComputePipelineAsync` per call, which can be 100-500 ms on Dawn/Metal).
+- **Cached ≈ 1.1–1.3× faster than Warm** (skip Stage-1 Barrett+Montgomery).
+
+At `n = 2^20`:
+- **Cold ≈ 2–3× slower than BB**.
+- **Warm ≈ 1.05–1.15× faster than cold** (compile amortised over larger compute).
+- **Cached ≈ 1.10–1.25× faster than warm** (Stage-1 is ~10–15 % at this N).
+
+Numbers depend heavily on browser, backend (Dawn/Metal vs Dawn/Vulkan), and GPU.
+
+---
+
+## Verifying correctness
+
+Every variant in the warm-benchmark panel checks against the fixture's `expectedResult`. A green check means bit-identical output to the Noble-JS reference.
+
+CPU-side unit tests that were run in this session (and still green):
+
+```bash
+yarn test src/submission/miscellaneous/tests/bn254.test.ts           # 23 tests, BN254 field + curve + MSM ref
+yarn test src/submission/miscellaneous/tests/jacobian_bn254.test.ts   # 33 tests, Jacobian formulas + signed Pippenger
+yarn test src/submission/miscellaneous/tests/bn254_pipeline_trace.test.ts  # 4 tests, CPU mirror of the cuZK pipeline
+yarn test src/submission/miscellaneous/tests/glv_bn254.test.ts        # 4 tests, new GLV module
+```
+
+**No browser / WebGPU runtime was available in the optimisation environment**, so I could not run `compute_bn254_msm*` end-to-end here. Everything GPU-facing was verified statically via `yarn tsc --noEmit` plus the CPU-reference tests listed above. Tomorrow's browser run is the final verification step.
+
+---
+
+## Per-commit technical detail
+
+### Phase 0 — CPU-phase instrumentation (`875d9b8`)
+
+`CpuTimer` parallels the existing `Profiler` (which times GPU compute passes via `timestamp-query`) and reports host-side phases that were previously invisible:
+
+```
+[cpu-phases] curve=bn254 N=1048576
+  device_acquire           N.NN ms
+  split_host_copy          N.NN ms      ; input Buffer → halved bytes
+  upload_inputs            N.NN ms      ; 3 writeBuffer calls
+  compile_convert_shader   N.NN ms
+  compile_transpose_shader N.NN ms
+  compile_smvp_shader      N.NN ms      ; accumulated over chunk loop
+  compile_bpr1_shader      N.NN ms
+  compile_bpr2_shader      N.NN ms
+  convert_host_total       N.NN ms
+  transpose_host_total     N.NN ms
+  smvp_host_total          N.NN ms
+  bpr_host_total           N.NN ms
+  readback_total           N.NN ms      ; mapAsync + copy
+  cpu_horner_total         N.NN ms      ; 4096 JS bigint adds + Horner
+  wall (total)             N.NN ms
+```
+
+This is **the regression harness** for every subsequent optimisation — before any further change lands, note the baseline for each phase; after, confirm the targeted phase shrank and nothing else regressed.
+
+### Phase 1 — Persistent GPU context (`3497703`)
+
+[gpu_context.ts](src/submission/implementation/cuzk/gpu_context.ts) — holds one long-lived `GPUDevice` plus three caches: shader code strings, compiled `GPUComputePipeline`s (keyed by curve + stage + workgroup shape), and a storage-buffer pool. New entry-point `compute_bn254_msm_with_context(context, points, scalars)`; legacy `compute_bn254_msm(points, scalars)` is unchanged.
+
+Behaviour change: when a context is supplied, `device.destroy()` is **not** called on exit, and every `createComputePipelineAsync` is first a cache lookup. First warm call after page load is still slow (compile); subsequent calls skip compile entirely.
+
+### Phase 2 — Cached SRS bases (`00a3037`)
+
+Splits Stage 1 into:
+
+- `precompute_bn254_bases(ctx, points_buffer)` — runs once per SRS load. New point-only shader [convert_points_only.template.wgsl](src/submission/implementation/wgsl/cuzk/convert_points_only.template.wgsl) reads affine `(x, y)` and writes Montgomery-form BigInt buffers. Returns a `CachedBases` handle holding both.
+- `compute_bn254_msm_cached(ctx, cachedBases, scalars_buffer)` — per MSM. New scalars-only shader [decompose_scalars_signed_only.template.wgsl](src/submission/implementation/wgsl/cuzk/decompose_scalars_signed_only.template.wgsl) produces the exact same `scalar_chunks_sb` the original convert shader did. Downstream (transpose → SMVP → BPR → Horner) is unchanged.
+
+At `n = 2^20` the cached path skips ~80 MB of CPU→GPU point upload and all `n` Barrett reductions per MSM.
+
+### Phase 3 — GLV endomorphism module (`b56b286`)
+
+[glv_bn254.ts](src/submission/implementation/cuzk/glv_bn254.ts) — BN254 cube-root-of-unity constants and `bn254_glv_decompose(k)` that returns signed `(k1, k2)` with `k ≡ k1 + k2·LAMBDA (mod r)` and `|k1|, |k2| < 2^128`. Constants verified:
+
+- `LAMBDA² + LAMBDA + 1 ≡ 0 (mod r)` ✓
+- `BETA² + BETA + 1 ≡ 0 (mod q)` ✓
+- Against @noble/curves: `phi(x, y) = (BETA · x, y) == LAMBDA · P` for random `P` ✓
+- End-to-end MSM identity `Σ k_i·P_i == Σ k1_i·P_i + Σ k2_i·phi(P_i)` ✓
+- 200 random `k`: `max |k_i|` bits = 126 ≤ 128 ✓
+
+**Not yet wired into the GPU pipeline.** Full integration requires either (a) doubling the point buffer per-call with sign pre-applied (simpler, but voids SRS caching because pre-signed points are per-scalar) or (b) keeping 2n cached `{P_i, phi(P_i)}` and threading a sign flag through a new decomposer shader (more code, keeps caching). See **Deferred** section.
+
+---
+
+## Deferred — items I scoped in OPTIMISATIONS.md but did not land this session
+
+These are ordered by expected remaining win if landed on top of Phase 1+2:
+
+1. **GLV pipeline wiring.** Biggest single remaining algorithmic win. Halves effective scalar bit-length → halves `T` in Pippenger → halves SMVP + BPR work. Expected additional **1.4–1.7×** on top of Phase 1+2. The CPU module (`b56b286`) is ready; what's missing is a new shader that handles signed 128-bit scalars and a `scalar_bit_length` override plumbed through `ShaderManager`. Estimated 4–8 hours of careful work.
+
+2. **Batch affine addition in SMVP.** Biggest-if-it-lands win, but structurally invasive. Replaces Jacobian mixed-add ($7\mathcal{M}+4\mathcal{S}$) with affine-add + Montgomery batch inversion (~$3\mathcal{M}$ per add amortised). Matches Barretenberg's "affine trick." Expected additional **1.3–1.5×** on top of GLV. Estimated 2 weeks.
+
+3. **Parallel transpose.** The current transpose is one thread per subtask (16 threads total at s=16). A 3-pass count/scan/scatter parallelisation would run it at `n·T` threads. Stage-share is small (~3–5 % at n=2^20), so end-to-end win is **1.03–1.08×** at large N — but it **unblocks small-N** regimes (at n=2^16 this stage is a visible fraction). Estimated 4–7 days.
+
+4. **Specialised Montgomery squaring.** In `add-2007-bl` Jacobian add, 5 of the 16 field multiplications are squarings; each squaring's limb-product cost can drop from $L^2 = 400$ u32 muls to $L(L+1)/2 = 210$ u32 muls if written as a proper squaring. Expected **1.08–1.12×** on EC hot path. Caveat: carry analysis at 13-bit limbs is finicky and non-trivial to get right. Estimated 3–5 days.
+
+5. **GPU-side final aggregation.** Today 4096 JS bigint adds + Montgomery decodes run on CPU after readback. Small absolute saving (~3–10 ms); move to GPU once the pre-compile cost is already amortised (Phase 1 does that). Estimated 2 days.
+
+6. **Branchless EC formulas.** Drop `is_zero(p1.z)` / collision-detection branches in `add_points` for SRS inputs where collisions are vanishingly rare. Expected **1.05–1.15×** on EC hot path. Risk: the BPR running-sum pattern trivially produces equal operands (identity bucket after non-identity), so we need the safe fallback to still be present — can't just delete the branches, must route the collision lane to a slow path. Estimated 3–5 days.
+
+### Target arithmetic
+
+If Phase 1+2 land **~2.0×** warm (my point estimate: 1.3 × 1.15 × 1.35 for compile + cached-stage1 + device reuse compounded across warm calls of a 20-MSM proof), then to reach **3× over BB** starting from 2.5× slower, we need another ~3.75× warm:
+
+- GLV wiring: 1.6×
+- Batch affine: 1.4×
+- Specialised mont_sqr: 1.1×
+- Branchless EC: 1.1×
+
+Stacked: 1.6 × 1.4 × 1.1 × 1.1 ≈ **2.7×**, cumulative **~5.4×** on warm → **~2.15× faster than BB**.
+
+Realistically hitting the full 3× over BB WASM-MT also needs either a `subgroups` win (once Chrome ships it broadly) or CPU-side work on the BB reference falling apart at high N. Landing **GLV wiring + batch affine** together should put us firmly in the ≥ 2× faster than BB bucket; the stretch to 3× needs one more structural win.
+
+---
+
+## Reproducibility checklist
+
+Everything needed to verify tomorrow:
+
+- [ ] `yarn start`, open http://localhost:4040 in Chrome (not Firefox — no `timestamp-query`).
+- [ ] Pick BN254 + an N with an existing fixture.
+- [ ] Click **Run warm benchmark** in the new green panel.
+- [ ] Compare "cached vs BB" ratio. **> 1 = we're faster than BB WASM-MT.**
+- [ ] Check the per-run variance in the log — high variance means the device or the page is thermally throttled; rerun.
+- [ ] Inspect the `[cpu-phases]` console log (each MSM prints it). Look for any phase that's an unexpected fraction of wall time.
+- [ ] If "warm vs cold" < 1.2× at n=2^16, investigate compile cache (check
+      `context.pipelineCache` sizes in a debugger; there should be 5 entries
+      after the first MSM and no new entries on subsequent calls).
+- [ ] If "cached vs warm" < 1.1× at any N, check that `compute_bn254_msm_cached` is actually hitting the scalars-only shader path — the `[cpu-phases]` log should show `compile_scalars_only_shader` and should **not** show `compile_convert_shader` on repeat calls.
+
+---
+
+## Known risks / things to watch for
+
+1. **Dawn / Metal codegen quirks.** `bpr_bn254.template.wgsl` already has workarounds for Z-slot losses on the function-return path; any new shader touching `Point` structs needs to be tested on Chrome/Dawn/Metal specifically. The point-only and scalars-only shaders I added don't construct `Point`s at all, so they should be safe, but the cached-path correctness still needs a browser-run to confirm.
+2. **`maxStorageBufferBindingSize`.** At n=2^20 the bucket buffers already push against the 128 MiB default; nothing in this session allocates more, but GLV pipeline wiring with 2n points would.
+3. **Shader cache key collisions.** Every `getOrCreatePipeline` call site uses a hand-built cache key. I've included curve, stage, workgroup size, num_columns, input_size, and (for BPR) the debug-capture flag. If two callers accidentally produce the same key for different shader sources, the cache will serve the wrong pipeline. I'm confident in the current keys but a mechanical check (hash the shader source into the key) would be safer long-term.
+4. **Scalars-only shader vs unified convert shader.** I've asserted they produce bit-identical `scalar_chunks_sb` output by lifting the same 40-line block verbatim. But browser verification is essential. The UI's `correct=true` check covers this: if cached result == fixture result, the two shaders agree downstream. If cached result differs, the diff between the scalars-only and the original unified shader is the first place to look.
