@@ -505,10 +505,6 @@ const diffTrace = (
       const off = (t * 8 + k) * stride;
       return decodeMontBuffer(dbg.subarray(off, off + stride), 1, num_words, word_size, rinv)[0];
     };
-    // Field helpers
-    const fmod = (a: bigint): bigint => ((a % BN254_BASE_FIELD) + BN254_BASE_FIELD) % BN254_BASE_FIELD;
-    const fmul = (a: bigint, b: bigint): bigint => fmod(a * b);
-    const fsub = (a: bigint, b: bigint): bigint => fmod(a - b);
     const labels: Record<number, string> = {
       0: 'g.x', 1: 'g.z', 2: 'sm.x', 3: 'sm.z',
       4: 'X3_out', 5: 'Y3_out', 6: 'Z3@site', 7: 'Z3_out',
@@ -527,23 +523,20 @@ const diffTrace = (
         0: refG.X, 1: refG.Z, 2: refSM.X, 3: refSM.Z,
       };
       if (refG.Z !== 0n && refSM.Z !== 0n) {
-        const Z1Z1 = fmul(refG.Z, refG.Z);
-        const Z2Z2 = fmul(refSM.Z, refSM.Z);
-        const U1 = fmul(refG.X, Z2Z2);
-        const U2 = fmul(refSM.X, Z1Z1);
-        const H = fsub(U2, U1);
-        // Slots 4/5/6/7 all expect the final formula outputs; slot 6 is the
+        // Slots 4/5/6/7 expect the final formula outputs; slot 6 is the
         // mid-branch capture of Z3 and should match slot 7 (the outer read).
         ref[4] = row.expected.X;
         ref[5] = row.expected.Y;
         ref[6] = row.expected.Z;
         ref[7] = row.expected.Z;
       }
-      // Find first divergent k. Skip k>=4 if either input is identity.
+      // Find first divergent k. Skip k=4..7 if either input is identity:
+      // the formula-else branch isn't entered, the GPU doesn't write those
+      // slots, and the JS ref leaves them undefined.
       let firstDiv: number | null = null;
       const skipFormulaInts = refG.Z === 0n || refSM.Z === 0n;
       for (let k = 0; k < 8; k++) {
-        if (skipFormulaInts && k >= 4 && k <= 6) continue;
+        if (skipFormulaInts && k >= 4 && k <= 7) continue;
         const gpu = decodeAt(t, k);
         if (gpu !== ref[k]) {
           firstDiv = k;
@@ -570,11 +563,6 @@ const diffTrace = (
     for (let t = 0; t < bpr_workgroup_size && dumped < 3; t++) {
       const row = bpr2Rows[t];
       if (row.g_input.Z === 0n || row.sm_expected.Z === 0n) continue;
-      const Z1Z1 = fmul(row.g_input.Z, row.g_input.Z);
-      const Z2Z2 = fmul(row.sm_expected.Z, row.sm_expected.Z);
-      const U1 = fmul(row.g_input.X, Z2Z2);
-      const U2 = fmul(row.sm_expected.X, Z1Z1);
-      const H = fsub(U2, U1);
       const ref: Record<number, bigint> = {
         0: row.g_input.X, 1: row.g_input.Z, 2: row.sm_expected.X, 3: row.sm_expected.Z,
         4: row.expected.X, 5: row.expected.Y, 6: row.expected.Z, 7: row.expected.Z,
