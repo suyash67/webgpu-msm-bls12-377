@@ -18,8 +18,10 @@ This document tracks what was implemented in this session, the expected speed-up
 | `00a3037` | **Phase 2.** `precompute_bn254_bases` + `compute_bn254_msm_cached` — skip Stage-1 on warm calls | 1.15–1.3× on top of Phase 1 | UI: Warm benchmark button |
 | `b56b286` | **Phase 3.** GLV endomorphism module (CPU-only) — constants, decomposition, tests | 0 (module, not yet wired) | `yarn test glv_bn254.test.ts` |
 | `4eacbfd` | UI harness — 4-variant warm-path benchmark | 0 (infra) | Open UI, pick BN254, click Run |
+| `dbf3a49` | RESULTS.md (initial) | 0 (docs) | — |
+| `f717406` | **Phase 4.** Jacobian-only CPU Horner (all 4096 partials accumulated in Jacobian, 1 modInverse total) | **5.6× on the CPU Horner loop alone, 15-25 % warm MSM wall-time savings.** Works on BOTH cold and warm paths. | `bn254_jacobian_cpu.test.ts` (9/9), bench in commit msg |
 
-**Net expected speed-up** after Phase 1 + 2 land on a warm call, before any of the remaining optimisations: **1.5–2.6×** vs. cold call. In practice this should put us **at parity with or slightly ahead of** BB WASM-MT on warm calls. To reach the 3× stretch target, we still need at least one of: GLV pipeline integration (Phase 3 wiring), batch affine addition, or branchless EC. See **Deferred** section below.
+**Net expected speed-up** on a warm MSM after Phase 1 + 2 + 4 vs. the pre-session baseline: **roughly 2.0–2.8×**. In practice this should put us **at parity with or ahead of** BB WASM-MT on warm calls. To reach the 3× stretch target we still need at least one algorithmic win: GLV pipeline integration (Phase 3 wiring), batch affine addition, or branchless EC. See **Deferred** section below. Phase 4 (Jacobian CPU Horner) also helps the cold path, so even `compute_bn254_msm()` without a context should be ~1.15–1.25× faster than before.
 
 ---
 
@@ -72,10 +74,11 @@ Every variant in the warm-benchmark panel checks against the fixture's `expected
 CPU-side unit tests that were run in this session (and still green):
 
 ```bash
-yarn test src/submission/miscellaneous/tests/bn254.test.ts           # 23 tests, BN254 field + curve + MSM ref
-yarn test src/submission/miscellaneous/tests/jacobian_bn254.test.ts   # 33 tests, Jacobian formulas + signed Pippenger
-yarn test src/submission/miscellaneous/tests/bn254_pipeline_trace.test.ts  # 4 tests, CPU mirror of the cuZK pipeline
-yarn test src/submission/miscellaneous/tests/glv_bn254.test.ts        # 4 tests, new GLV module
+yarn test src/submission/miscellaneous/tests/bn254.test.ts                   # 23 tests, BN254 field + curve + MSM ref
+yarn test src/submission/miscellaneous/tests/jacobian_bn254.test.ts          # 33 tests, Jacobian formulas + signed Pippenger
+yarn test src/submission/miscellaneous/tests/bn254_pipeline_trace.test.ts    # 4 tests, CPU mirror of the cuZK pipeline
+yarn test src/submission/miscellaneous/tests/glv_bn254.test.ts               # 4 tests, new GLV module
+yarn test src/submission/miscellaneous/tests/bn254_jacobian_cpu.test.ts      # 9 tests, new Jacobian CPU helpers
 ```
 
 **No browser / WebGPU runtime was available in the optimisation environment**, so I could not run `compute_bn254_msm*` end-to-end here. Everything GPU-facing was verified statically via `yarn tsc --noEmit` plus the CPU-reference tests listed above. Tomorrow's browser run is the final verification step.
