@@ -1,5 +1,7 @@
 import mustache from "mustache";
 import convert_point_coords_and_decompose_scalars from "../wgsl/cuzk/convert_point_coords_and_decompose_scalars.template.wgsl";
+import convert_points_only_shader from "../wgsl/cuzk/convert_points_only.template.wgsl";
+import decompose_scalars_signed_only_shader from "../wgsl/cuzk/decompose_scalars_signed_only.template.wgsl";
 import extract_word_from_bytes_le_funcs from "../wgsl/cuzk/extract_word_from_bytes_le.template.wgsl";
 import structs from "../wgsl/struct/structs.template.wgsl";
 import bigint_funcs from "../wgsl/bigint/bigint.template.wgsl";
@@ -136,6 +138,80 @@ export class ShaderManager {
       },
     );
     return shaderCode;
+  }
+
+  // Point-only Stage-1 convert shader — used to pre-warm SRS-backed bases
+  // into Montgomery form on the GPU once, so subsequent MSM calls can skip
+  // the point-side of the original `gen_convert_points_and_decomp_scalars`
+  // shader.
+  public gen_convert_points_only_shader(
+    workgroup_size: number,
+    num_y_workgroups: number,
+  ): string {
+    const num_16_bit_words_per_coord = Math.ceil(
+      (this.num_words * this.word_size) / 16,
+    );
+    const coord_u32_words = this.curveConfig.coordinateByteLength / 4;
+    return mustache.render(
+      convert_points_only_shader,
+      {
+        workgroup_size,
+        num_y_workgroups,
+        num_words: this.num_words,
+        word_size: this.word_size,
+        n0: this.n0,
+        mask: this.mask,
+        two_pow_word_size: this.two_pow_word_size,
+        p_limbs: this.p_limbs,
+        r_limbs: this.r_limbs,
+        mu_limbs: this.mu_limbs,
+        w_mask: this.w_mask,
+        slack: this.slack,
+        num_words_mul_two: this.num_words * 2,
+        num_words_plus_one: this.num_words + 1,
+        num_16_bit_words_per_coord,
+        coord_u32_words,
+        coord_u32_words_mul_two: coord_u32_words * 2,
+        recompile: this.recompile,
+      },
+      {
+        structs,
+        bigint_funcs,
+        field_funcs,
+        barrett_funcs,
+        montgomery_product_funcs,
+        extract_word_from_bytes_le_funcs,
+      },
+    );
+  }
+
+  // Signed-scalar-decomposition-only shader — the complementary warm-path
+  // shader to `gen_convert_points_only_shader`. Produces the
+  // shifted-signed bucket-index array that the transpose stage expects.
+  public gen_decompose_scalars_signed_only_shader(
+    workgroup_size: number,
+    num_y_workgroups: number,
+    num_subtasks: number,
+    num_columns: number,
+  ): string {
+    const scalar_u32_words = this.curveConfig.scalarByteLength / 4;
+    return mustache.render(
+      decompose_scalars_signed_only_shader,
+      {
+        workgroup_size,
+        num_y_workgroups,
+        num_subtasks,
+        num_columns,
+        chunk_size: this.chunk_size,
+        input_size: this.input_size,
+        scalar_u32_words,
+        scalar_bitlength: this.curveConfig.scalarBitLength,
+        recompile: this.recompile,
+      },
+      {
+        extract_word_from_bytes_le_funcs,
+      },
+    );
   }
 
   public gen_transpose_shader(workgroup_size: number) {

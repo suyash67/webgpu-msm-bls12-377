@@ -1,0 +1,74 @@
+// Scalars-only variant of `convert_point_coords_and_decompose_scalars`.
+// Reads 32-byte LE scalars from a packed u32 buffer and writes one
+// shifted-signed bucket index per scalar per subtask into `chunks`.
+//
+// Purpose. Warm-path MSM with cached SRS bases: points are already in
+// Montgomery form on the GPU, so we skip the Barrett + Mont work
+// entirely and only need to decompose scalars. The resulting
+// `chunks_sb` feeds the transpose → SMVP → BPR chain identically to
+// the unified convert shader.
+//
+// Mirrors lines 88–129 of
+// `convert_point_coords_and_decompose_scalars.template.wgsl` verbatim
+// so downstream stages see byte-identical inputs.
+
+{{ > extract_word_from_bytes_le_funcs }}
+
+@group(0) @binding(0)
+var<storage, read> scalars: array<u32>;
+
+@group(0) @binding(1)
+var<storage, read_write> chunks: array<u32>;
+
+@group(0) @binding(2)
+var<uniform> input_size: u32;
+
+const NUM_SUBTASKS = {{ num_subtasks }}u;
+const CHUNK_SIZE = {{ chunk_size }}u;
+
+@compute
+@workgroup_size({{ workgroup_size }})
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let gidx = global_id.x;
+    let gidy = global_id.y;
+    let id = gidx * {{ num_y_workgroups }}u + gidy;
+
+    let INPUT_SIZE = input_size;
+
+    var scalar_bytes: array<u32, 16>;
+    for (var i = 0u; i < {{ scalar_u32_words }}u; i++) {
+        let s = scalars[id * {{ scalar_u32_words }}u + i];
+        let hi = s >> 16u;
+        let lo = s & 65535u;
+        scalar_bytes[15 - (i * 2)] = lo;
+        scalar_bytes[15 - (i * 2) - 1] = hi;
+    }
+
+    var chunks_arr: array<u32, {{ num_subtasks }}>;
+    for (var i = 0u; i < NUM_SUBTASKS; i++) {
+        chunks_arr[i] = extract_word_from_bytes_le(scalar_bytes, i, CHUNK_SIZE);
+    }
+    chunks_arr[NUM_SUBTASKS - 1] = scalar_bytes[0] >> (((NUM_SUBTASKS * CHUNK_SIZE - {{ scalar_bitlength }}u) + 16u) - CHUNK_SIZE);
+
+    let l = {{ num_columns }}u;
+    let s = l / 2u;
+
+    var signed_slices: array<i32, {{ num_subtasks }}>;
+    var carry = 0u;
+    for (var i = 0u; i < NUM_SUBTASKS; i ++) {
+        signed_slices[i] = i32(chunks_arr[i] + carry);
+        if (signed_slices[i] >= i32(s)) {
+            signed_slices[i] = (i32(l) - signed_slices[i]) * -1i;
+            carry = 1u;
+        } else {
+            carry = 0u;
+        }
+    }
+
+    for (var i = 0u; i < NUM_SUBTASKS; i++) {
+        let offset = i * INPUT_SIZE;
+        chunks[id + offset] = u32(signed_slices[i]) + s;
+    }
+
+    {{{ recompile }}}
+}

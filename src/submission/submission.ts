@@ -38,6 +38,10 @@ import {
 } from "./implementation/cuzk/gpu";
 import { GpuContext } from "./implementation/cuzk/gpu_context";
 import {
+  CachedBases,
+  precompute_bn254_bases,
+} from "./implementation/cuzk/cached_bases";
+import {
   u8s_to_bigints,
   u8s_to_numbers,
   u8s_to_numbers_32,
@@ -144,6 +148,36 @@ export const compute_bn254_msm_with_context = async (
   );
 
 export { GpuContext };
+export { CachedBases, precompute_bn254_bases };
+
+/**
+ * BN254 MSM with precomputed SRS bases. The caller uploads the SRS to
+ * the GPU once via `precompute_bn254_bases(context, points_buffer)`
+ * and then reuses the returned `CachedBases` across many MSM calls —
+ * skipping the point upload and Montgomery conversion entirely on each
+ * call. Only the scalars buffer is uploaded per MSM.
+ *
+ * Intended for the Honk/chonk prover flow that issues 20–50 MSMs per
+ * proof against the same SRS.
+ */
+export const compute_bn254_msm_cached = async (
+  context: GpuContext,
+  cachedBases: CachedBases,
+  scalars: Buffer,
+  log_result = true,
+): Promise<{ x: bigint; y: bigint }> =>
+  compute_curve_msm(
+    // The `baseAffinePoints` argument is ignored on the cached path;
+    // passing an empty Buffer keeps the type signature happy.
+    Buffer.alloc(0),
+    scalars,
+    BN254_CURVE_CONFIG,
+    log_result,
+    false,
+    undefined,
+    context,
+    cachedBases,
+  );
 
 /**
  * Compile (or fetch from cache) a compute pipeline.
@@ -281,6 +315,15 @@ const compute_curve_msm = async (
   // When null/undefined (legacy path), the function creates a device,
   // runs the pipeline once, and destroys the device on exit.
   context?: GpuContext,
+  // Optional precomputed SRS bases. When provided:
+  //   - `baseAffinePoints` is ignored.
+  //   - Stage-1 point conversion is skipped entirely.
+  //   - Only scalars are uploaded; a scalars-only decomposition shader
+  //     runs in place of the full convert shader.
+  //   - The cached `point_x_sb`, `point_y_sb` feed SMVP directly.
+  // Requires `context` to match `cached_bases.context` (not checked at
+  // runtime for efficiency — caller must not cross the streams).
+  cached_bases?: CachedBases,
 ): Promise<{ x: bigint; y: bigint }> => {
   const curveParams = compute_misc_params(
     curveConfig.baseFieldModulus,
@@ -288,10 +331,35 @@ const compute_curve_msm = async (
   );
   const num_words = curveParams.num_words;
   const rinv = curveParams.rinv;
-  const input_size = (scalars as Buffer).length / curveConfig.scalarByteLength;
+  const input_size = cached_bases
+    ? cached_bases.input_size
+    : (scalars as Buffer).length / curveConfig.scalarByteLength;
 
   if (input_size === 0) {
     return { x: BigInt(0), y: BigInt(1) };
+  }
+
+  // Sanity: cached_bases forces the persistent-context path.
+  if (cached_bases !== undefined && context === undefined) {
+    throw new Error(
+      "compute_curve_msm: cached_bases requires a context to share its device",
+    );
+  }
+  if (cached_bases !== undefined && cached_bases.context !== context) {
+    throw new Error(
+      "compute_curve_msm: cached_bases.context must equal the passed-in context",
+    );
+  }
+  if (
+    cached_bases !== undefined &&
+    (scalars as Buffer).length / curveConfig.scalarByteLength !==
+      cached_bases.input_size
+  ) {
+    throw new Error(
+      `compute_curve_msm: scalar count ${
+        (scalars as Buffer).length / curveConfig.scalarByteLength
+      } does not match cached base count ${cached_bases.input_size}`,
+    );
   }
 
   // CPU-side per-phase timer. Orthogonal to the GPU `Profiler` below (which
@@ -356,18 +424,45 @@ const compute_curve_msm = async (
   // Calculate the workgroup size and number of workgroups
   const workgroup = await calculate_workgoups(input_size);
 
-  const c_shader = shaderManager.gen_convert_points_and_decomp_scalars_shader(
-    workgroup.c_workgroup_size,
-    workgroup.c_num_y_workgroups,
-    num_subtasks,
-    num_columns,
-  );
+  let point_x_sb: GPUBuffer;
+  let point_y_sb: GPUBuffer;
+  let scalar_chunks_sb: GPUBuffer;
 
-  // Convert the affine points to Montgomery form and decompose the scalars
-  // using a single shader
-  cpu_timer.mark("convert_host_begin");
-  const { point_x_sb, point_y_sb, scalar_chunks_sb } =
-    await convert_point_coords_and_decompose_shaders(
+  if (cached_bases) {
+    // Warm path: points are already Montgomery-form on the GPU. Only do
+    // scalar decomposition.
+    cpu_timer.mark("convert_host_begin");
+    point_x_sb = cached_bases.point_x_sb;
+    point_y_sb = cached_bases.point_y_sb;
+    scalar_chunks_sb = await decompose_scalars_only_gpu(
+      shaderManager,
+      workgroup.c_workgroup_size,
+      workgroup.c_num_x_workgroups,
+      workgroup.c_num_y_workgroups,
+      device,
+      commandEncoder,
+      scalars as Buffer,
+      num_subtasks,
+      num_columns,
+      input_size,
+      curveConfig,
+      profiler.stage("decompose_scalars_only"),
+      cpu_timer,
+      context,
+    );
+    cpu_timer.phaseFrom("convert_host_total", "convert_host_begin");
+  } else {
+    const c_shader = shaderManager.gen_convert_points_and_decomp_scalars_shader(
+      workgroup.c_workgroup_size,
+      workgroup.c_num_y_workgroups,
+      num_subtasks,
+      num_columns,
+    );
+
+    // Convert the affine points to Montgomery form and decompose the scalars
+    // using a single shader
+    cpu_timer.mark("convert_host_begin");
+    const converted = await convert_point_coords_and_decompose_shaders(
       c_shader,
       workgroup.c_num_x_workgroups,
       workgroup.c_num_y_workgroups,
@@ -386,7 +481,11 @@ const compute_curve_msm = async (
       cpu_timer,
       context,
     );
-  cpu_timer.phaseFrom("convert_host_total", "convert_host_begin");
+    point_x_sb = converted.point_x_sb;
+    point_y_sb = converted.point_y_sb;
+    scalar_chunks_sb = converted.scalar_chunks_sb;
+    cpu_timer.phaseFrom("convert_host_total", "convert_host_begin");
+  }
 
   if (debug_trace) {
     const dx = mkStaging(point_x_sb.size);
@@ -1041,6 +1140,80 @@ export const convert_point_coords_and_decompose_shaders = async (
   }
 
   return { point_x_sb, point_y_sb, scalar_chunks_sb };
+};
+
+/**
+ * Warm-path Stage-1 replacement: decompose scalars only, skipping the
+ * point-side Barrett + Montgomery conversion entirely. Called by
+ * `compute_curve_msm` when a `CachedBases` is supplied.
+ *
+ * The output `scalar_chunks_sb` is bit-identical to what the full
+ * convert shader would have produced for the same scalars, so the
+ * downstream transpose/SMVP/BPR stages are untouched.
+ */
+const decompose_scalars_only_gpu = async (
+  shaderManager: ShaderManager,
+  workgroup_size: number,
+  num_x_workgroups: number,
+  num_y_workgroups: number,
+  device: GPUDevice,
+  commandEncoder: GPUCommandEncoder,
+  scalars_buffer: Buffer,
+  num_subtasks: number,
+  num_columns: number,
+  input_size: number,
+  curveConfig: CurveConfig,
+  timestampWrites?: GPUComputePassTimestampWrites,
+  cpu_timer?: CpuTimer,
+  context?: GpuContext,
+): Promise<GPUBuffer> => {
+  const shaderCode = shaderManager.gen_decompose_scalars_signed_only_shader(
+    workgroup_size,
+    num_y_workgroups,
+    num_subtasks,
+    num_columns,
+  );
+
+  cpu_timer?.mark("upload_scalars_begin");
+  const scalars_sb = create_and_write_sb(device, scalars_buffer);
+  cpu_timer?.phaseFrom("upload_scalars", "upload_scalars_begin");
+
+  const scalar_chunks_sb = create_sb(device, input_size * num_subtasks * 4);
+  const params_bytes = numbers_to_u8s_for_gpu([input_size]);
+  const params_ub = create_and_write_ub(device, params_bytes);
+
+  cpu_timer?.mark("compile_scalars_only_begin");
+  const { pipeline: computePipeline, bindGroupLayout } =
+    await compile_pipeline_cached(
+      device,
+      ["read-only-storage", "storage", "uniform"],
+      shaderCode,
+      "main",
+      context,
+      `${curveConfig.id}:decompose_scalars_only:${workgroup_size}:${num_y_workgroups}:${num_subtasks}:${num_columns}:${input_size}`,
+    );
+  cpu_timer?.phaseFrom(
+    "compile_scalars_only_shader",
+    "compile_scalars_only_begin",
+  );
+
+  const bindGroup = create_bind_group(device, bindGroupLayout, [
+    scalars_sb,
+    scalar_chunks_sb,
+    params_ub,
+  ]);
+
+  execute_pipeline(
+    commandEncoder,
+    computePipeline,
+    bindGroup,
+    num_x_workgroups,
+    num_y_workgroups,
+    1,
+    timestampWrites,
+  );
+
+  return scalar_chunks_sb;
 };
 
 /*
