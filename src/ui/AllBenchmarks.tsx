@@ -12,6 +12,7 @@ import {
 } from '../reference/reference';
 import { compute_msm, compute_bn254_msm } from '../submission/submission';
 import { Bn254DebugTraceButton } from './Bn254DebugTraceButton';
+import { WarmBn254Benchmark } from './WarmBn254Benchmark';
 import CSVExportButton from './CSVExportButton';
 import { TestCaseDropDown } from './TestCaseDropDown';
 import { PowersTestCase, TestCase, loadTestCase } from '../test-data/testCases';
@@ -303,6 +304,13 @@ export const AllBenchmarks: React.FC = () => {
             bufferPoints={bufferPoints}
             bufferScalars={bufferScalars}
             disabled={disabledBenchmark}
+          />
+          <WarmBn254Benchmark
+            bufferPoints={bufferPoints}
+            bufferScalars={bufferScalars}
+            expectedResult={expectedResult}
+            disabled={disabledBenchmark}
+            postResult={postResult}
           />
         </>
       )}
