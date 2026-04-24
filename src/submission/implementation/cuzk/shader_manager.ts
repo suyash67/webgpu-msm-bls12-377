@@ -5,10 +5,12 @@ import structs from "../wgsl/struct/structs.template.wgsl";
 import bigint_funcs from "../wgsl/bigint/bigint.template.wgsl";
 import field_funcs from "../wgsl/field/field.template.wgsl";
 import ec_bls12_377_funcs from "../wgsl/curve/ec_bls12_377.template.wgsl";
+import ec_bn254_funcs from "../wgsl/curve/ec_bn254.template.wgsl";
 import barrett_funcs from "../wgsl/cuzk/barrett.template.wgsl";
 import montgomery_product_funcs from "../wgsl/montgomery/mont_pro_product.template.wgsl";
 import transpose_serial_shader from "../wgsl/cuzk/transpose_serial.wgsl";
 import smvp_bls12_377_shader from "../wgsl/cuzk/smvp_bls12_377.template.wgsl";
+import smvp_bn254_shader from "../wgsl/cuzk/smvp_bn254.template.wgsl";
 import bpr_shader from "../wgsl/cuzk/bpr.template.wgsl";
 import {
   compute_misc_params,
@@ -147,9 +149,33 @@ export class ShaderManager {
     return shaderCode;
   }
 
+  // Pick the EC-functions partial for the configured curve.
+  //   - BLS12-377: short-Weierstrass projective (existing, untouched)
+  //   - BN254:     short-Weierstrass Jacobian with mixed-add (new)
+  // Both are valid for a=0 curves, but the Jacobian+madd path is ~1.8x
+  // faster on the SMVP bucket inner loop.
+  private ec_funcs_for_curve(): string {
+    if (this.curveConfig.id === "bn254") {
+      // Temporary load-time marker so we can verify the browser is running
+      // the new Jacobian path and not a cached bundle. Remove once stable.
+      console.log(
+        "[shader_manager] BN254 -> ec_bn254 (v23-FIX: Z3 chain moved to right after H is born — bypasses Tint reusing H's slot; original EFD math preserved verbatim)",
+      );
+      return ec_bn254_funcs;
+    }
+    return ec_bls12_377_funcs;
+  }
+
   public gen_smvp_shader(workgroup_size: number, num_csr_cols: number) {
+    // The BN254 SMVP shader is a fork of the BLS12-377 one whose bucket
+    // inner loop calls `add_points_mixed` (Z2=1 specialization) instead of
+    // the general `add_points`. Everything else is identical.
+    const smvp_shader =
+      this.curveConfig.id === "bn254"
+        ? smvp_bn254_shader
+        : smvp_bls12_377_shader;
     const shaderCode = mustache.render(
-      smvp_bls12_377_shader,
+      smvp_shader,
       {
         word_size: this.word_size,
         num_words: this.num_words,
@@ -169,13 +195,13 @@ export class ShaderManager {
         bigint_funcs,
         montgomery_product_funcs,
         field_funcs,
-        ec_funcs: ec_bls12_377_funcs,
+        ec_funcs: this.ec_funcs_for_curve(),
       },
     );
     return shaderCode;
   }
 
-  public gen_bpr_shader(workgroup_size: number) {
+  public gen_bpr_shader(workgroup_size: number, capture_debug = false) {
     const shaderCode = mustache.render(
       bpr_shader,
       {
@@ -189,13 +215,14 @@ export class ShaderManager {
         index_shift: this.index_shift,
         workgroup_size,
         recompile: this.recompile,
+        capture_debug,
       },
       {
         structs,
         bigint_funcs,
         montgomery_product_funcs,
         field_funcs,
-        ec_funcs: ec_bls12_377_funcs,
+        ec_funcs: this.ec_funcs_for_curve(),
       },
     );
     return shaderCode;

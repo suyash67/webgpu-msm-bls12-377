@@ -33,6 +33,7 @@ import {
   create_sb,
   read_from_gpu,
   execute_pipeline,
+  Profiler,
 } from "./implementation/cuzk/gpu";
 import {
   u8s_to_bigints,
@@ -55,6 +56,7 @@ import {
   CpuPoint,
   CurveConfig,
 } from "./implementation/cuzk/curve_config";
+import { createBn254AffinePointFromJacobian } from "./implementation/cuzk/bn254";
 
 /*
  * End-to-end implementation of the modified cuZK MSM algorithm by Lu et al,
@@ -114,12 +116,87 @@ export const compute_bn254_msm = async (
     force_recompile,
   );
 
+// Intermediate Montgomery-form buffers captured during compute_curve_msm
+// when debug_trace is enabled. Each Uint8Array is the raw byte buffer
+// (num_words × 4 bytes per value) and length-dependent per stage.
+export type DebugTraceDump = {
+  // After convert_points. point_x/y hold input_size BigInt values in
+  // Montgomery form. There is no per-point z output from this stage.
+  convert: {
+    point_x_mont: Uint8Array;
+    point_y_mont: Uint8Array;
+  };
+  // After SMVP (all dispatches complete).
+  smvp: {
+    bucket_x_mont: Uint8Array;
+    bucket_y_mont: Uint8Array;
+    bucket_z_mont: Uint8Array;
+  };
+  // After BPR stage 1.
+  bpr1: {
+    bucket_x_mont: Uint8Array;
+    bucket_y_mont: Uint8Array;
+    bucket_z_mont: Uint8Array;
+    g_points_x_mont: Uint8Array;
+    g_points_y_mont: Uint8Array;
+    g_points_z_mont: Uint8Array;
+  };
+  // After BPR stage 2.
+  bpr2: {
+    g_points_x_mont: Uint8Array;
+    g_points_y_mont: Uint8Array;
+    g_points_z_mont: Uint8Array;
+    // Per-thread intermediates from the inline add-2007-bl formula in
+    // stage_2 (subtask 0 only). 8 BigInts per thread, indexed as
+    // debug_capture[thread_id * 8 + k] with k as documented in
+    // bpr.template.wgsl.
+    debug_capture?: Uint8Array;
+  };
+  // Pipeline parameters so the caller can decode the buffers correctly.
+  params: {
+    input_size: number;
+    chunk_size: number;
+    num_columns: number;
+    num_subtasks: number;
+    num_words: number;
+    word_size: number;
+    bpr_workgroup_size: number;
+  };
+};
+
+// Returns the MSM result plus raw intermediate buffer dumps from each
+// pipeline stage. Intended for step-by-step diffing against a JS reference
+// (see src/submission/miscellaneous/tests/bn254_pipeline_trace.test.ts) to
+// pinpoint which WebGPU stage diverges from the algorithm's expected
+// behavior.
+export const compute_bn254_msm_debug_trace = async (
+  baseAffinePoints: BigIntPoint[] | U32ArrayPoint[] | Buffer,
+  scalars: bigint[] | Uint32Array[] | Buffer,
+  log_result = false,
+  force_recompile = false,
+): Promise<{ x: bigint; y: bigint; trace: DebugTraceDump }> => {
+  const trace: Partial<DebugTraceDump> = {};
+  const result = await compute_curve_msm(
+    baseAffinePoints,
+    scalars,
+    BN254_CURVE_CONFIG,
+    log_result,
+    force_recompile,
+    trace,
+  );
+  return { ...result, trace: trace as DebugTraceDump };
+};
+
 const compute_curve_msm = async (
   baseAffinePoints: BigIntPoint[] | U32ArrayPoint[] | Buffer,
   scalars: bigint[] | Uint32Array[] | Buffer,
   curveConfig: CurveConfig,
   log_result = true,
   force_recompile = false,
+  // When provided, compute_curve_msm will stage-copy the intermediate GPU
+  // buffers into mapped staging buffers and populate this object before
+  // returning. See DebugTraceDump for the schema.
+  debug_trace?: Partial<DebugTraceDump>,
 ): Promise<{ x: bigint; y: bigint }> => {
   const curveParams = compute_misc_params(
     curveConfig.baseFieldModulus,
@@ -156,6 +233,31 @@ const compute_curve_msm = async (
   // Create single command encoder for device
   const commandEncoder = device.createCommandEncoder();
 
+  // Per-pass GPU profiler. No-ops if "timestamp-query" isn't supported.
+  const profiler = new Profiler(device);
+
+  // When debug_trace is requested, we stage-copy intermediate buffers to
+  // MAP_READ-usable staging buffers. They accumulate into debug_stagings
+  // and get mapped/decoded at the end (before device.destroy).
+  type DebugStagings = {
+    convert?: { point_x: GPUBuffer; point_y: GPUBuffer };
+    smvp?: { bucket_x: GPUBuffer; bucket_y: GPUBuffer; bucket_z: GPUBuffer };
+    bpr1?: {
+      bucket_x: GPUBuffer; bucket_y: GPUBuffer; bucket_z: GPUBuffer;
+      g_x: GPUBuffer; g_y: GPUBuffer; g_z: GPUBuffer;
+    };
+    bpr2?: { g_x: GPUBuffer; g_y: GPUBuffer; g_z: GPUBuffer; debug_capture?: GPUBuffer };
+  };
+  const debug_stagings: DebugStagings = {};
+  const mkStaging = (size: number): GPUBuffer =>
+    device.createBuffer({
+      size,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+  const copyToStaging = (src: GPUBuffer, dst: GPUBuffer) => {
+    commandEncoder.copyBufferToBuffer(src, 0, dst, 0, src.size);
+  };
+
   // Calculate the workgroup size and number of workgroups
   const workgroup = await calculate_workgoups(input_size);
 
@@ -183,7 +285,17 @@ const compute_curve_msm = async (
       chunk_size,
       curveConfig,
       curveParams,
+      false,
+      profiler.stage("convert_points"),
     );
+
+  if (debug_trace) {
+    const dx = mkStaging(point_x_sb.size);
+    const dy = mkStaging(point_y_sb.size);
+    copyToStaging(point_x_sb, dx);
+    copyToStaging(point_y_sb, dy);
+    debug_stagings.convert = { point_x: dx, point_y: dy };
+  }
 
   // Buffers to  store the SMVP result (the bucket sum). They are overwritten per iteration
   const bucket_sum_coord_bytelength =
@@ -203,6 +315,8 @@ const compute_curve_msm = async (
     num_rows,
     num_subtasks,
     scalar_chunks_sb,
+    false,
+    profiler.stage("transpose"),
   );
 
   // Calculate the number of workgroups for the SMVP stage
@@ -263,7 +377,19 @@ const compute_curve_msm = async (
       bucket_sum_x_sb,
       bucket_sum_y_sb,
       bucket_sum_z_sb,
+      false,
+      profiler.stage(`smvp[offset=${offset}]`),
     );
+  }
+
+  if (debug_trace) {
+    const bx = mkStaging(bucket_sum_x_sb.size);
+    const by = mkStaging(bucket_sum_y_sb.size);
+    const bz = mkStaging(bucket_sum_z_sb.size);
+    copyToStaging(bucket_sum_x_sb, bx);
+    copyToStaging(bucket_sum_y_sb, by);
+    copyToStaging(bucket_sum_z_sb, bz);
+    debug_stagings.smvp = { bucket_x: bx, bucket_y: by, bucket_z: bz };
   }
 
   /// This is a dynamic variable that determines the number of CSR
@@ -280,7 +406,21 @@ const compute_curve_msm = async (
   const g_points_z_sb = create_sb(device, g_points_coord_bytelength);
 
   // Bucket points reduction (BPR) - stage 1
-  const bpr_shader = shaderManager.gen_bpr_shader(b_workgroup_size);
+  // When debug_trace is requested, compile the BPR shader with the
+  // `capture_debug` Mustache flag enabled. This adds a 7th storage binding
+  // (debug_capture: array<BigInt>) and stage_2 writes 8 intermediate
+  // BigInts per thread to it. Both stage_1 and stage_2 pipelines must use
+  // a bind group layout that includes this binding because they share the
+  // shader source. Stage_1 just declares it (no writes).
+  const bpr_shader = shaderManager.gen_bpr_shader(
+    b_workgroup_size,
+    /* capture_debug */ !!debug_trace,
+  );
+  // 8 BigInts per thread × workgroup_size threads (subtask 0 only — the
+  // diagnostic only inspects subtask 0). One BigInt = num_words u32s.
+  const debug_capture_sb = debug_trace
+    ? create_sb(device, b_workgroup_size * 8 * num_words * 4)
+    : undefined;
   for (let subtask_idx = 0; subtask_idx < num_subtasks; subtask_idx += num_subtasks_per_bpr_1) {
     await bpr_1(
       bpr_shader,
@@ -296,7 +436,29 @@ const compute_curve_msm = async (
       g_points_x_sb,
       g_points_y_sb,
       g_points_z_sb,
+      false,
+      profiler.stage(`bpr_1[subtask=${subtask_idx}]`),
+      debug_capture_sb,
     );
+  }
+
+  if (debug_trace) {
+    const bx = mkStaging(bucket_sum_x_sb.size);
+    const by = mkStaging(bucket_sum_y_sb.size);
+    const bz = mkStaging(bucket_sum_z_sb.size);
+    const gx = mkStaging(g_points_x_sb.size);
+    const gy = mkStaging(g_points_y_sb.size);
+    const gz = mkStaging(g_points_z_sb.size);
+    copyToStaging(bucket_sum_x_sb, bx);
+    copyToStaging(bucket_sum_y_sb, by);
+    copyToStaging(bucket_sum_z_sb, bz);
+    copyToStaging(g_points_x_sb, gx);
+    copyToStaging(g_points_y_sb, gy);
+    copyToStaging(g_points_z_sb, gz);
+    debug_stagings.bpr1 = {
+      bucket_x: bx, bucket_y: by, bucket_z: bz,
+      g_x: gx, g_y: gy, g_z: gz,
+    };
   }
 
   // Bucket points reduction (BPR) - stage 2
@@ -317,8 +479,28 @@ const compute_curve_msm = async (
       g_points_x_sb,
       g_points_y_sb,
       g_points_z_sb,
+      false,
+      profiler.stage(`bpr_2[subtask=${subtask_idx}]`),
+      debug_capture_sb,
     );
   }
+
+  if (debug_trace) {
+    const gx = mkStaging(g_points_x_sb.size);
+    const gy = mkStaging(g_points_y_sb.size);
+    const gz = mkStaging(g_points_z_sb.size);
+    copyToStaging(g_points_x_sb, gx);
+    copyToStaging(g_points_y_sb, gy);
+    copyToStaging(g_points_z_sb, gz);
+    const dbg = mkStaging(debug_capture_sb!.size);
+    copyToStaging(debug_capture_sb!, dbg);
+    debug_stagings.bpr2 = { g_x: gx, g_y: gy, g_z: gz, debug_capture: dbg };
+  }
+
+  // Resolve profiling queries before the encoder is finished inside
+  // read_from_gpu. Safe to call unconditionally — no-ops when timestamps
+  // are unavailable.
+  profiler.resolve(commandEncoder);
 
   // Map results back from GPU
   const data = await read_from_gpu(device, commandEncoder, [
@@ -326,6 +508,69 @@ const compute_curve_msm = async (
     g_points_y_sb,
     g_points_z_sb,
   ]);
+
+  // Read profiling timings and log a per-stage breakdown before we destroy
+  // the device. Must run after submit() inside read_from_gpu but before
+  // device.destroy() invalidates the readback buffer.
+  const profile = await profiler.report();
+  if (profile && log_result) {
+    log_profile_report(profile, curveConfig.id, input_size);
+  }
+
+  // Decode intermediate debug-trace staging buffers (if requested) before
+  // we destroy the device and invalidate them.
+  if (debug_trace) {
+    const mapAll = async (buf: GPUBuffer): Promise<Uint8Array> => {
+      await buf.mapAsync(GPUMapMode.READ, 0, buf.size);
+      const out = new Uint8Array(buf.getMappedRange(0, buf.size).slice(0));
+      buf.unmap();
+      return out;
+    };
+    if (debug_stagings.convert) {
+      debug_trace.convert = {
+        point_x_mont: await mapAll(debug_stagings.convert.point_x),
+        point_y_mont: await mapAll(debug_stagings.convert.point_y),
+      };
+    }
+    if (debug_stagings.smvp) {
+      debug_trace.smvp = {
+        bucket_x_mont: await mapAll(debug_stagings.smvp.bucket_x),
+        bucket_y_mont: await mapAll(debug_stagings.smvp.bucket_y),
+        bucket_z_mont: await mapAll(debug_stagings.smvp.bucket_z),
+      };
+    }
+    if (debug_stagings.bpr1) {
+      debug_trace.bpr1 = {
+        bucket_x_mont: await mapAll(debug_stagings.bpr1.bucket_x),
+        bucket_y_mont: await mapAll(debug_stagings.bpr1.bucket_y),
+        bucket_z_mont: await mapAll(debug_stagings.bpr1.bucket_z),
+        g_points_x_mont: await mapAll(debug_stagings.bpr1.g_x),
+        g_points_y_mont: await mapAll(debug_stagings.bpr1.g_y),
+        g_points_z_mont: await mapAll(debug_stagings.bpr1.g_z),
+      };
+    }
+    if (debug_stagings.bpr2) {
+      debug_trace.bpr2 = {
+        g_points_x_mont: await mapAll(debug_stagings.bpr2.g_x),
+        g_points_y_mont: await mapAll(debug_stagings.bpr2.g_y),
+        g_points_z_mont: await mapAll(debug_stagings.bpr2.g_z),
+      };
+      if (debug_stagings.bpr2.debug_capture) {
+        debug_trace.bpr2.debug_capture = await mapAll(
+          debug_stagings.bpr2.debug_capture,
+        );
+      }
+    }
+    debug_trace.params = {
+      input_size,
+      chunk_size,
+      num_columns,
+      num_subtasks,
+      num_words,
+      word_size: curveConfig.wordSize,
+      bpr_workgroup_size: b_workgroup_size,
+    };
+  }
 
   // Destroy the GPU device object
   device.destroy();
@@ -348,11 +593,24 @@ const compute_curve_msm = async (
 
   const points: CpuPoint[] = [];
 
+  // The GPU emits points in the coordinate system of its EC shader.
+  //   - BLS12-377 path: projective (X, Y, Z), affine = (X/Z, Y/Z).
+  //       curveConfig.createAffinePoint already performs this normalisation.
+  //   - BN254 path:    Jacobian (X, Y, Z), affine = (X/Z^2, Y/Z^3).
+  //       createBn254AffinePointFromJacobian performs this normalisation.
+  // Both paths de-Montgomerise first by multiplying by rinv.
+  const toAffine =
+    curveConfig.id === "bn254"
+      ? (x: bigint, y: bigint, z: bigint) =>
+          createBn254AffinePointFromJacobian(x, y, z) as CpuPoint
+      : (x: bigint, y: bigint, z: bigint) =>
+          curveConfig.createAffinePoint(x, y, z);
+
   // For a small number of points, this is extremely fast in the CPU
   for (let i = 0; i < num_subtasks; i++) {
     let point = curveConfig.zero;
     for (let j = 0; j < b_workgroup_size; j++) {
-      const reduced_point = curveConfig.createAffinePoint(
+      const reduced_point = toAffine(
         (g_points_x_mont_coords[i * b_workgroup_size + j] * rinv) %
           curveConfig.baseFieldModulus,
         (g_points_y_mont_coords[i * b_workgroup_size + j] * rinv) %
@@ -382,6 +640,31 @@ const compute_curve_msm = async (
   }
 
   return r;
+};
+
+// Group per-pass timings by stage family (everything before the first `[`)
+// and print a compact breakdown. Output columns: stage, passes, sum(ms).
+const log_profile_report = (
+  entries: { label: string; ms: number }[],
+  curveId: string,
+  input_size: number,
+): void => {
+  const groups = new Map<string, { count: number; sum: number }>();
+  let total = 0;
+  for (const { label, ms } of entries) {
+    const family = label.split("[", 1)[0];
+    const g = groups.get(family) ?? { count: 0, sum: 0 };
+    g.count += 1;
+    g.sum += ms;
+    groups.set(family, g);
+    total += ms;
+  }
+  console.log(`[gpu-profile] curve=${curveId} N=${input_size}`);
+  for (const [family, { count, sum }] of groups) {
+    const countStr = count > 1 ? ` x${count}` : "";
+    console.log(`  ${family.padEnd(18)}${countStr.padEnd(5)} ${sum.toFixed(2)} ms`);
+  }
+  console.log(`  ${"total (passes only)".padEnd(23)} ${total.toFixed(2)} ms`);
 };
 
 export const calculate_workgoups = async (input_size: number) => {
@@ -460,6 +743,7 @@ export const convert_point_coords_and_decompose_shaders = async (
   curveConfig = BLS12_377_CURVE_CONFIG,
   curveParams = params,
   debug = false,
+  timestampWrites?: GPUComputePassTimestampWrites,
 ) => {
   const r = curveParams.r;
   assert(num_subtasks * chunk_size === curveConfig.scalarBitLength);
@@ -527,6 +811,7 @@ export const convert_point_coords_and_decompose_shaders = async (
     num_x_workgroups,
     num_y_workgroups,
     1,
+    timestampWrites,
   );
 
   // Debug the output of the shader. This should **not** be run in
@@ -611,6 +896,7 @@ export const transpose_gpu = async (
   num_subtasks: number,
   scalar_chunks_sb: GPUBuffer,
   debug = false,
+  timestampWrites?: GPUComputePassTimestampWrites,
 ): Promise<{
   all_csc_col_ptr_sb: GPUBuffer;
   all_csc_val_idxs_sb: GPUBuffer;
@@ -681,6 +967,7 @@ export const transpose_gpu = async (
     num_x_workgroups,
     num_y_workgroups,
     1,
+    timestampWrites,
   );
 
   // Debug the output of the shader. This should **not** be run in production
@@ -744,6 +1031,7 @@ export const smvp_gpu = async (
   bucket_sum_y_sb: GPUBuffer,
   bucket_sum_z_sb: GPUBuffer,
   debug = false,
+  timestampWrites?: GPUComputePassTimestampWrites,
 ) => {
   const num_words = params.num_words;
   const word_size = params.word_size;
@@ -792,6 +1080,7 @@ export const smvp_gpu = async (
     num_x_workgroups,
     num_y_workgroups,
     num_z_workgroups,
+    timestampWrites,
   );
 
   // Debug the output of the shader. This should **not** be run in production
@@ -893,6 +1182,8 @@ const bpr_1 = async (
   g_points_y_sb: GPUBuffer,
   g_points_z_sb: GPUBuffer,
   debug = false,
+  timestampWrites?: GPUComputePassTimestampWrites,
+  debug_capture_sb?: GPUBuffer,
 ) => {
   let original_bucket_sum_x_sb;
   let original_bucket_sum_y_sb;
@@ -933,24 +1224,20 @@ const bpr_1 = async (
   ]);
   const params_ub = create_and_write_ub(device, params_bytes);
 
-  const bindGroupLayout = create_bind_group_layout(device, [
-    "storage",
-    "storage",
-    "storage",
-    "storage",
-    "storage",
-    "storage",
-    "uniform",
-  ]);
-  const bindGroup = create_bind_group(device, bindGroupLayout, [
-    bucket_sum_x_sb,
-    bucket_sum_y_sb,
-    bucket_sum_z_sb,
-    g_points_x_sb,
-    g_points_y_sb,
-    g_points_z_sb,
-    params_ub,
-  ]);
+  // When debug_capture_sb is provided, the BPR shader was compiled with the
+  // capture_debug Mustache flag, which adds @binding(7) for debug_capture.
+  // Both pipelines (stage_1 and stage_2) must include it in their bind
+  // group layout because they share the shader source.
+  const bindGroupLayout = create_bind_group_layout(
+    device,
+    debug_capture_sb
+      ? ["storage", "storage", "storage", "storage", "storage", "storage", "uniform", "storage"]
+      : ["storage", "storage", "storage", "storage", "storage", "storage", "uniform"],
+  );
+  const bindGroup = create_bind_group(device, bindGroupLayout, debug_capture_sb
+    ? [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub, debug_capture_sb]
+    : [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub],
+  );
 
   const computePipeline = await create_compute_pipeline(
     device,
@@ -970,6 +1257,7 @@ const bpr_1 = async (
     num_x_workgroups,
     num_y_workgroups,
     num_z_workgroups,
+    timestampWrites,
   );
 
   if (
@@ -1101,6 +1389,8 @@ const bpr_2 = async (
   g_points_y_sb: GPUBuffer,
   g_points_z_sb: GPUBuffer,
   debug = false,
+  timestampWrites?: GPUComputePassTimestampWrites,
+  debug_capture_sb?: GPUBuffer,
 ) => {
   // Parameters as a uniform buffer
   const params_bytes = numbers_to_u8s_for_gpu([
@@ -1108,25 +1398,17 @@ const bpr_2 = async (
   ]);
   const params_ub = create_and_write_ub(device, params_bytes);
 
-  const bindGroupLayout = create_bind_group_layout(device, [
-    "storage",
-    "storage",
-    "storage",
-    "storage",
-    "storage",
-    "storage",
-    "uniform",
-  ]);
+  const bindGroupLayout = create_bind_group_layout(
+    device,
+    debug_capture_sb
+      ? ["storage", "storage", "storage", "storage", "storage", "storage", "uniform", "storage"]
+      : ["storage", "storage", "storage", "storage", "storage", "storage", "uniform"],
+  );
 
-  const bindGroup = create_bind_group(device, bindGroupLayout, [
-    bucket_sum_x_sb,
-    bucket_sum_y_sb,
-    bucket_sum_z_sb,
-    g_points_x_sb,
-    g_points_y_sb,
-    g_points_z_sb,
-    params_ub,
-  ]);
+  const bindGroup = create_bind_group(device, bindGroupLayout, debug_capture_sb
+    ? [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub, debug_capture_sb]
+    : [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub],
+  );
 
   const computePipeline = await create_compute_pipeline(
     device,
@@ -1146,6 +1428,7 @@ const bpr_2 = async (
     num_x_workgroups,
     num_y_workgroups,
     num_z_workgroups,
+    timestampWrites,
   );
 
   if (debug) {

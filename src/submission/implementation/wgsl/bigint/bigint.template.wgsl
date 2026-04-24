@@ -43,3 +43,17 @@ fn bigint_gt(x: ptr<function, BigInt>, y: ptr<function, BigInt>) -> u32 {
     }
     return 0u;
 }
+
+// Bit-exact equality on the limb representation. Note this is stricter than
+// "value equivalence mod p": e.g. 0 and p are equivalent mod p but do NOT
+// compare equal under this function. Callers that need value equivalence
+// should compare inputs BEFORE subtraction (fr_sub can produce a limb-
+// representation of p when the two inputs are equal mod p).
+fn bigint_eq(x: ptr<function, BigInt>, y: ptr<function, BigInt>) -> bool {
+    for (var i = 0u; i < NUM_WORDS; i ++) {
+        if ((*x).limbs[i] != (*y).limbs[i]) {
+            return false;
+        }
+    }
+    return true;
+}

@@ -49,10 +49,15 @@ fn montgomery_product(x: ptr<function, BigInt>, y: ptr<function, BigInt>) -> Big
 }
 
 fn conditional_reduce(x: ptr<function, BigInt>, y: ptr<function, BigInt>) -> BigInt {
-    // Determine if x > y
+    // Reduce when x >= y, not just x > y. The equality case matters: if x is
+    // a limb-wise copy of p (value-0 mod p but non-canonical), is_zero() would
+    // return false downstream, and that breaks identity checks in the EC
+    // shaders. Reducing on == ensures the output is always canonical in
+    // [0, p).
     var x_gt_y = bigint_gt(x, y);
+    var x_eq_y = bigint_eq(x, y);
 
-    if (x_gt_y == 1u) {
+    if (x_gt_y == 1u || x_eq_y) {
         var res: BigInt;
         bigint_sub(x, y, &res);
         return res;

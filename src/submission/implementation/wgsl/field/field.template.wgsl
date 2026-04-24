@@ -15,9 +15,16 @@ fn fr_reduce(a: ptr<function, BigInt>) -> BigInt {
     return res;
 }
 
-fn fr_sub(a: ptr<function, BigInt>, b: ptr<function, BigInt>) -> BigInt { 
+fn fr_sub(a: ptr<function, BigInt>, b: ptr<function, BigInt>) -> BigInt {
     var res: BigInt;
-    
+
+    // Short-circuit a == b to canonical 0. Without this, the "a < b" branch
+    // below would return p - (b - a) = p - 0 = p (value 0 mod p but limbs
+    // != 0), which breaks is_zero() checks downstream in the EC shaders.
+    if (bigint_eq(a, b)) {
+        return res; // fresh BigInt, limbs all 0
+    }
+
     var c = bigint_gt(a, b);
     if (c == 0u) { // a < b
         var r: BigInt;

@@ -11,6 +11,7 @@ import {
   wasm_compute_bn254_msm_bb_mt,
 } from '../reference/reference';
 import { compute_msm, compute_bn254_msm } from '../submission/submission';
+import { Bn254DebugTraceButton } from './Bn254DebugTraceButton';
 import CSVExportButton from './CSVExportButton';
 import { TestCaseDropDown } from './TestCaseDropDown';
 import { PowersTestCase, TestCase, loadTestCase } from '../test-data/testCases';
@@ -295,6 +296,11 @@ export const AllBenchmarks: React.FC = () => {
             msmFunc={compute_bn254_msm}
             postResult={postResult}
             bold={true}
+          />
+          <Bn254DebugTraceButton
+            bufferPoints={bufferPoints}
+            bufferScalars={bufferScalars}
+            disabled={disabledBenchmark}
           />
         </>
       )}

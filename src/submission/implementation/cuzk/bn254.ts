@@ -77,6 +77,28 @@ export const createBn254AffinePoint = (
   };
 };
 
+// Convert a Jacobian point (X, Y, Z) where affine = (X/Z^2, Y/Z^3) to affine.
+// Used by the GPU readback path when the WebGPU shader produces Jacobian
+// coordinates (the BN254 path — see src/submission/implementation/wgsl/curve/
+// ec_bn254.template.wgsl). The projective variant is createBn254AffinePoint.
+export const createBn254AffinePointFromJacobian = (
+  x: bigint,
+  y: bigint,
+  z: bigint,
+): Bn254Point => {
+  if (mod(z) === BigInt(0)) {
+    return BN254_ZERO;
+  }
+
+  const zInv = modInverse(z);
+  const zInv2 = mod(zInv * zInv);
+  const zInv3 = mod(zInv2 * zInv);
+  return {
+    x: mod(x * zInv2),
+    y: mod(y * zInv3),
+  };
+};
+
 export const isBn254Zero = (point: Bn254Point): boolean =>
   point.infinity === true;
 
