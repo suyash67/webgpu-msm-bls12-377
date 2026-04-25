@@ -41,6 +41,7 @@ import {
   CachedBases,
   precompute_bn254_bases,
 } from "./implementation/cuzk/cached_bases";
+import { bn254_prepare_glv_inputs } from "./implementation/cuzk/glv_bn254";
 import {
   u8s_to_bigints,
   u8s_to_numbers,
@@ -188,6 +189,88 @@ export const compute_bn254_msm_cached = async (
   );
 
 /**
+ * GLV-accelerated BN254 MSM. Halves the effective scalar bit-length
+ * from 256 to 128 by decomposing each k_i into (k1_i, k2_i) such that
+ * k_i ≡ k1_i + k2_i · LAMBDA (mod r) and pairing them with (P_i, phi(P_i)).
+ *
+ * The pipeline runs as if it were operating on 2n points of 128-bit
+ * scalars: T = 8 subtasks instead of 16, halving SMVP and BPR work.
+ *
+ * This entrypoint is the cold path (re-uploads points each call) — no
+ * cached-bases integration yet, because signs depend on per-call scalars
+ * and would either need pre-cached `{P, -P, phi(P), -phi(P)}` (4n
+ * points, 320 MB at n=2^20) or a sign-aware shader. Plain re-upload at
+ * 2n is the simplest correct version.
+ *
+ * Input formats match `compute_bn254_msm`:
+ *   - rawPoints:  n × 64 bytes (alternating x, y, 32 bytes each)
+ *   - rawScalars: n × 32 bytes (LE, 256-bit Fr)
+ *
+ * Internally:
+ *   - CPU prep: bn254_prepare_glv_inputs → (2n × 64-byte points,
+ *                                            2n × 16-byte abs-value scalars).
+ *   - GPU: full pipeline with input_size = 2n, num_subtasks = 8,
+ *          scalar_bit_length = 128, scalar_byte_length = 16.
+ */
+export const compute_bn254_msm_glv = async (
+  rawPoints: Buffer,
+  rawScalars: Buffer,
+  log_result = true,
+  force_recompile = false,
+): Promise<{ x: bigint; y: bigint }> => {
+  const { points2n, scalars2n } = bn254_prepare_glv_inputs(
+    rawPoints,
+    rawScalars,
+  );
+  return compute_curve_msm(
+    points2n,
+    scalars2n,
+    BN254_CURVE_CONFIG,
+    log_result,
+    force_recompile,
+    undefined,
+    undefined,
+    undefined,
+    {
+      scalar_bit_length: 128,
+      scalar_byte_length: 16,
+      num_subtasks: 8,
+    },
+  );
+};
+
+/**
+ * GLV variant with a persistent context. Same semantics as
+ * `compute_bn254_msm_glv` but reuses pipelines + device across calls.
+ */
+export const compute_bn254_msm_glv_with_context = async (
+  context: GpuContext,
+  rawPoints: Buffer,
+  rawScalars: Buffer,
+  log_result = true,
+): Promise<{ x: bigint; y: bigint }> => {
+  const { points2n, scalars2n } = bn254_prepare_glv_inputs(
+    rawPoints,
+    rawScalars,
+  );
+  return compute_curve_msm(
+    points2n,
+    scalars2n,
+    BN254_CURVE_CONFIG,
+    log_result,
+    false,
+    undefined,
+    context,
+    undefined,
+    {
+      scalar_bit_length: 128,
+      scalar_byte_length: 16,
+      num_subtasks: 8,
+    },
+  );
+};
+
+/**
  * Compile (or fetch from cache) a compute pipeline.
  *
  * Without a context, this is `create_compute_pipeline` plus a matching
@@ -332,6 +415,17 @@ const compute_curve_msm = async (
   // Requires `context` to match `cached_bases.context` (not checked at
   // runtime for efficiency — caller must not cross the streams).
   cached_bases?: CachedBases,
+  // GLV-specific overrides. When set, the pipeline interprets `scalars`
+  // as `glv_override.scalar_byte_length`-byte LE unsigned integers
+  // (e.g. 16 bytes for 128-bit GLV scalars), and uses
+  // `glv_override.num_subtasks` (e.g. 8 instead of 16). The point buffer
+  // is expected to already be 2n in length, with signs of the original
+  // (k1, k2) absorbed into Y.
+  glv_override?: {
+    scalar_bit_length: number;
+    scalar_byte_length: number;
+    num_subtasks: number;
+  },
 ): Promise<{ x: bigint; y: bigint }> => {
   const curveParams = compute_misc_params(
     curveConfig.baseFieldModulus,
@@ -339,9 +433,11 @@ const compute_curve_msm = async (
   );
   const num_words = curveParams.num_words;
   const rinv = curveParams.rinv;
+  const effective_scalar_byte_length =
+    glv_override?.scalar_byte_length ?? curveConfig.scalarByteLength;
   const input_size = cached_bases
     ? cached_bases.input_size
-    : (scalars as Buffer).length / curveConfig.scalarByteLength;
+    : (scalars as Buffer).length / effective_scalar_byte_length;
 
   if (input_size === 0) {
     return { x: BigInt(0), y: BigInt(1) };
@@ -360,12 +456,12 @@ const compute_curve_msm = async (
   }
   if (
     cached_bases !== undefined &&
-    (scalars as Buffer).length / curveConfig.scalarByteLength !==
+    (scalars as Buffer).length / effective_scalar_byte_length !==
       cached_bases.input_size
   ) {
     throw new Error(
       `compute_curve_msm: scalar count ${
-        (scalars as Buffer).length / curveConfig.scalarByteLength
+        (scalars as Buffer).length / effective_scalar_byte_length
       } does not match cached base count ${cached_bases.input_size}`,
     );
   }
@@ -390,10 +486,12 @@ const compute_curve_msm = async (
 
   const num_columns = 2 ** chunk_size;
   const num_rows = Math.ceil(input_size / num_columns);
+  const effective_scalar_bit_length =
+    glv_override?.scalar_bit_length ?? curveConfig.scalarBitLength;
   const num_chunks_per_scalar = Math.ceil(
-    curveConfig.scalarBitLength / chunk_size,
+    effective_scalar_bit_length / chunk_size,
   );
-  const num_subtasks = num_chunks_per_scalar;
+  const num_subtasks = glv_override?.num_subtasks ?? num_chunks_per_scalar;
 
   // Each pass must use the same GPUDevice and GPUCommandEncoder, or else
   // storage buffers can't be reused across compute passes
@@ -465,6 +563,8 @@ const compute_curve_msm = async (
       workgroup.c_num_y_workgroups,
       num_subtasks,
       num_columns,
+      glv_override?.scalar_bit_length,
+      glv_override?.scalar_byte_length,
     );
 
     // Convert the affine points to Montgomery form and decompose the scalars
@@ -488,6 +588,7 @@ const compute_curve_msm = async (
       profiler.stage("convert_points"),
       cpu_timer,
       context,
+      effective_scalar_byte_length,
     );
     point_x_sb = converted.point_x_sb;
     point_y_sb = converted.point_y_sb;
@@ -647,7 +748,11 @@ const compute_curve_msm = async (
 
   /// This is a dynamic variable that determines the number of CSR
   /// matrices processed per invocation of the BPR shader. A safe default is 1.
-  const num_subtasks_per_bpr_1 = 16;
+  // BPR dispatches one workgroup per subtask in the X dimension. The
+  // original code hard-coded 16 because the default BN254 pipeline uses
+  // T=16 subtasks; the GLV path uses T=8, so we adapt to whatever
+  // num_subtasks is.
+  const num_subtasks_per_bpr_1 = Math.min(16, num_subtasks);
   const b_num_x_workgroups = num_subtasks_per_bpr_1;
   const b_workgroup_size = 256;
 
@@ -719,7 +824,7 @@ const compute_curve_msm = async (
   }
 
   // Bucket points reduction (BPR) - stage 2
-  const num_subtasks_per_bpr_2 = 16;
+  const num_subtasks_per_bpr_2 = Math.min(16, num_subtasks);
   const b_2_num_x_workgroups = num_subtasks_per_bpr_2;
   for (let subtask_idx = 0; subtask_idx < num_subtasks; subtask_idx += num_subtasks_per_bpr_2) {
     await bpr_2(
@@ -1073,10 +1178,17 @@ export const convert_point_coords_and_decompose_shaders = async (
   timestampWrites?: GPUComputePassTimestampWrites,
   cpu_timer?: CpuTimer,
   context?: GpuContext,
+  scalar_byte_length_override?: number,
 ) => {
   const r = curveParams.r;
-  assert(num_subtasks * chunk_size === curveConfig.scalarBitLength);
-  const input_size = scalars_buffer.length / curveConfig.scalarByteLength;
+  // GLV path passes a 128-bit override; the assertion only holds for the
+  // default-curve path.
+  if (scalar_byte_length_override === undefined) {
+    assert(num_subtasks * chunk_size === curveConfig.scalarBitLength);
+  }
+  const effective_scalar_byte_length =
+    scalar_byte_length_override ?? curveConfig.scalarByteLength;
+  const input_size = scalars_buffer.length / effective_scalar_byte_length;
 
   assert(
     points_buffer.length ===
@@ -1127,7 +1239,7 @@ export const convert_point_coords_and_decompose_shaders = async (
       shaderCode,
       "main",
       context,
-      `${curveConfig.id}:convert:${num_x_workgroups}:${num_y_workgroups}:${chunk_size}:${input_size}:${num_subtasks}`,
+      `${curveConfig.id}:convert:${num_x_workgroups}:${num_y_workgroups}:${chunk_size}:${input_size}:${num_subtasks}:sbl${effective_scalar_byte_length}`,
     );
   cpu_timer?.phaseFrom("compile_convert_shader", "compile_begin");
 

@@ -95,12 +95,20 @@ export class ShaderManager {
     num_y_workgroups: number,
     num_subtasks: number,
     num_columns: number,
+    scalar_bit_length_override?: number,
+    scalar_byte_length_override?: number,
   ): string {
     const num_16_bit_words_per_coord = Math.ceil(
       (this.num_words * this.word_size) / 16,
     );
     const coord_u32_words = this.curveConfig.coordinateByteLength / 4;
-    const scalar_u32_words = this.curveConfig.scalarByteLength / 4;
+    const scalar_byte_length =
+      scalar_byte_length_override ?? this.curveConfig.scalarByteLength;
+    const scalar_bit_length =
+      scalar_bit_length_override ?? this.curveConfig.scalarBitLength;
+    const scalar_u32_words = scalar_byte_length / 4;
+    const use_top_chunk_override =
+      scalar_bit_length % this.chunk_size !== 0;
     const shaderCode = mustache.render(
       convert_point_coords_and_decompose_scalars,
       {
@@ -128,7 +136,8 @@ export class ShaderManager {
         coord_u32_words,
         coord_u32_words_mul_two: coord_u32_words * 2,
         scalar_u32_words,
-        scalar_bitlength: this.curveConfig.scalarBitLength,
+        scalar_bitlength: scalar_bit_length,
+        use_top_chunk_override,
         recompile: this.recompile,
       },
       {
@@ -191,13 +200,30 @@ export class ShaderManager {
   // Signed-scalar-decomposition-only shader — the complementary warm-path
   // shader to `gen_convert_points_only_shader`. Produces the
   // shifted-signed bucket-index array that the transpose stage expects.
+  //
+  // Optional overrides allow the GLV path to render this shader for
+  // 128-bit scalars (T=8, scalar_byte_length=16): pass
+  //   - num_subtasks_override = 8
+  //   - scalar_bit_length_override = 128
+  //   - scalar_byte_length_override = 16
+  // The unaligned-top-chunk fixup is auto-disabled when bit_length %
+  // chunk_size == 0, which is true for both default (256/16) and GLV
+  // (128/16). For BLS12-377 (253/16) it stays enabled.
   public gen_decompose_scalars_signed_only_shader(
     workgroup_size: number,
     num_y_workgroups: number,
     num_subtasks: number,
     num_columns: number,
+    scalar_bit_length_override?: number,
+    scalar_byte_length_override?: number,
   ): string {
-    const scalar_u32_words = this.curveConfig.scalarByteLength / 4;
+    const scalar_byte_length =
+      scalar_byte_length_override ?? this.curveConfig.scalarByteLength;
+    const scalar_bit_length =
+      scalar_bit_length_override ?? this.curveConfig.scalarBitLength;
+    const scalar_u32_words = scalar_byte_length / 4;
+    const use_top_chunk_override =
+      scalar_bit_length % this.chunk_size !== 0;
     // The extract_word_from_bytes_le_funcs partial defines TWO functions:
     // extract_word_from_coord_bytes_le (which we don't call) and
     // extract_word_from_bytes_le (which we do). Mustache still expands the
@@ -219,7 +245,8 @@ export class ShaderManager {
         chunk_size: this.chunk_size,
         input_size: this.input_size,
         scalar_u32_words,
-        scalar_bitlength: this.curveConfig.scalarBitLength,
+        scalar_bitlength: scalar_bit_length,
+        use_top_chunk_override,
         num_16_bit_words_per_coord,
         recompile: this.recompile,
       },

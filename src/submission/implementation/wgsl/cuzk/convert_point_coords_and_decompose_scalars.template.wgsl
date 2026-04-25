@@ -101,7 +101,14 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let offset = i * INPUT_SIZE;
         chunks_arr[i] = extract_word_from_bytes_le(scalar_bytes, i, CHUNK_SIZE);
     }
+    {{#use_top_chunk_override}}
+    // Top-chunk fixup for non-aligned bit lengths (e.g. BLS12-377 L=253).
+    // Auto-disabled when scalar_bit_length is a multiple of chunk_size
+    // (default BN254 256/16 and GLV 128/16 — natural extract is correct
+    // and this override would zero out the top chunk for shorter
+    // scalar buffers).
     chunks_arr[NUM_SUBTASKS - 1] = scalar_bytes[0] >> (((NUM_SUBTASKS * CHUNK_SIZE - {{ scalar_bitlength }}u) + 16u) - CHUNK_SIZE);
+    {{/use_top_chunk_override}}
 
     // Iterate through chunks_arr to compute the signed indices
     let l = {{ num_columns }}u;

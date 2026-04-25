@@ -48,7 +48,16 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     for (var i = 0u; i < NUM_SUBTASKS; i++) {
         chunks_arr[i] = extract_word_from_bytes_le(scalar_bytes, i, CHUNK_SIZE);
     }
+    {{#use_top_chunk_override}}
+    // Override the top chunk for non-aligned bit lengths (e.g. BLS12-377
+    // L=253, c=16 → top chunk must be 13 bits, not 16). The natural
+    // extract reads beyond the scalar's high bit; this re-reads the
+    // top with proper masking. Disabled when scalar_bitlength % chunk_size
+    // == 0 (e.g. 256/16 or 128/16) where the natural extract is already
+    // correct AND this override would zero-out the top chunk on
+    // shorter scalar buffers (the GLV 128-bit case).
     chunks_arr[NUM_SUBTASKS - 1] = scalar_bytes[0] >> (((NUM_SUBTASKS * CHUNK_SIZE - {{ scalar_bitlength }}u) + 16u) - CHUNK_SIZE);
+    {{/use_top_chunk_override}}
 
     let l = {{ num_columns }}u;
     let s = l / 2u;

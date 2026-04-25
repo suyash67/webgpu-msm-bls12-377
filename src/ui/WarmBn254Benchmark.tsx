@@ -24,6 +24,8 @@ import {
   precompute_bn254_bases,
   compute_bn254_msm,
   compute_bn254_msm_cached,
+  compute_bn254_msm_glv,
+  compute_bn254_msm_glv_with_context,
 } from "../submission/submission";
 import { compute_bn254_msm_with_context } from "../submission/submission";
 import { wasm_compute_bn254_msm_bb_mt } from "../reference/reference";
@@ -199,6 +201,60 @@ export const WarmBn254Benchmark: React.FC<Props> = ({
       if (cachedLastResult !== null)
         postResult(cachedLastResult, cachedMedian, "warm+cached");
       cachedBases.destroy();
+    }
+
+    // 4. GLV warm — runs the full cold-style pipeline but with input
+    // size = 2n and num_subtasks = 8 (halves SMVP+BPR work). Re-uploads
+    // pre-signed 2n points each call. Diagnostic + 5 timed runs.
+    {
+      console.log("=== diagnostic GLV cold compute_bn254_msm_glv (log_result=true) ===");
+      try {
+        await compute_bn254_msm_glv(bufferPoints, bufferScalars, true);
+
+        // Use a context for the timed GLV runs to amortize compile.
+        const glvCtx = await GpuContext.create();
+        // Warmup
+        await compute_bn254_msm_glv_with_context(
+          glvCtx,
+          bufferPoints,
+          bufferScalars,
+          false,
+        );
+        console.log("=== diagnostic GLV warm compute_bn254_msm_glv_with_context (log_result=true) ===");
+        await compute_bn254_msm_glv_with_context(
+          glvCtx,
+          bufferPoints,
+          bufferScalars,
+          true,
+        );
+
+        const glvTimings: number[] = [];
+        let glvLastResult: { x: bigint; y: bigint } | null = null;
+        for (let i = 0; i < numRuns; i++) {
+          const t0 = performance.now();
+          glvLastResult = await compute_bn254_msm_glv_with_context(
+            glvCtx,
+            bufferPoints,
+            bufferScalars,
+            false,
+          );
+          const t1 = performance.now();
+          glvTimings.push(t1 - t0);
+        }
+        const glvMedian = median(glvTimings);
+        const glvCorrect = deepEqual(glvLastResult, expectedResult);
+        append(
+          `GLV warm: median=${glvMedian.toFixed(1)} ms correct=${glvCorrect}`,
+        );
+        append(`  vs cold: ${(coldMedian / glvMedian).toFixed(2)}× (Phase 6: GLV)`);
+        append(`  vs BB:   ${(bbMedian / glvMedian).toFixed(2)}×`);
+        if (glvLastResult !== null) postResult(glvLastResult, glvMedian, "GLV-warm");
+
+        glvCtx.destroy();
+      } catch (e) {
+        append(`GLV path FAILED: ${e}`);
+        console.error(e);
+      }
     }
 
     ctx.destroy();
