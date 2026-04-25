@@ -58,10 +58,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let num_columns = params[0];
     let input_size = params[1];
 
-    // NOTE: `meta` is a WGSL reserved keyword — use `target` instead.
-    let target = pair_target_meta[i];
-    let bucket_global = target.x;
-    let q_cursor = target.y;
+    // NOTE: `meta`, `target` are WGSL reserved keywords. `pair_info` is safe.
+    let pair_info = pair_target_meta[i];
+    let bucket_global = pair_info.x;
+    let q_cursor = pair_info.y;
 
     let subtask_idx = bucket_global / num_columns;
     let vi_offset = subtask_idx * input_size;
