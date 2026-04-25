@@ -74,6 +74,12 @@ export const WarmBn254Benchmark: React.FC<Props> = ({
     setRunning(true);
     setLog([]);
 
+    append(
+      "Diagnostic mode: each variant runs ONCE with log_result=true to print " +
+        "[cpu-phases] and [gpu-profile] reports to the browser console (open " +
+        "DevTools → Console).",
+    );
+
     // 0. Barretenberg baseline (warm) — serves as the reference.
     const bbTimings: number[] = [];
     let bbLastResult: { x: bigint; y: bigint } | null = null;
@@ -91,6 +97,12 @@ export const WarmBn254Benchmark: React.FC<Props> = ({
       `BB WASM-MT: median=${bbMedian.toFixed(1)} ms (runs=${bbTimings.map((t) => t.toFixed(0)).join(",")})`,
     );
     if (bbLastResult !== null) postResult(bbLastResult, bbMedian, "BB-MT median");
+
+    // Diagnostic call: one cold MSM with full per-phase logging — flushes the
+    // [cpu-phases] table and [gpu-profile] table to the console so we can see
+    // where 300+ ms is actually spent on this device.
+    console.log("=== diagnostic cold compute_bn254_msm (log_result=true) ===");
+    await compute_bn254_msm(bufferPoints, bufferScalars, true);
 
     // 1. Cold: compute_bn254_msm — each call creates + destroys a device,
     // recompiles 5 pipelines, Barrett-reduces all n points.
@@ -117,9 +129,14 @@ export const WarmBn254Benchmark: React.FC<Props> = ({
     // 2. Warm (persistent GpuContext; points re-uploaded each call — no
     // cached bases): first call pays shader-compile, subsequent calls don't.
     const ctx = await GpuContext.create();
+    // Diagnostic: warm-up + one logged call so we see warm phase breakdown.
+    await compute_bn254_msm_with_context(ctx, bufferPoints, bufferScalars, false);
+    console.log("=== diagnostic warm compute_bn254_msm_with_context (log_result=true) ===");
+    await compute_bn254_msm_with_context(ctx, bufferPoints, bufferScalars, true);
+
     const warmTimings: number[] = [];
     let warmLastResult: { x: bigint; y: bigint } | null = null;
-    for (let i = 0; i < numRuns + 1; i++) {
+    for (let i = 0; i < numRuns; i++) {
       const t0 = performance.now();
       warmLastResult = await compute_bn254_msm_with_context(
         ctx,
@@ -128,7 +145,7 @@ export const WarmBn254Benchmark: React.FC<Props> = ({
         false,
       );
       const t1 = performance.now();
-      if (i > 0) warmTimings.push(t1 - t0); // skip the first (compile) run
+      warmTimings.push(t1 - t0);
     }
     const warmMedian = median(warmTimings);
     const warmCorrect = deepEqual(warmLastResult, expectedResult);
@@ -154,9 +171,14 @@ export const WarmBn254Benchmark: React.FC<Props> = ({
     );
 
     if (cachedBases) {
+      // Diagnostic: warm-up + one logged call so we see cached phase breakdown.
+      await compute_bn254_msm_cached(ctx, cachedBases, bufferScalars, false);
+      console.log("=== diagnostic warm+cached compute_bn254_msm_cached (log_result=true) ===");
+      await compute_bn254_msm_cached(ctx, cachedBases, bufferScalars, true);
+
       const cachedTimings: number[] = [];
       let cachedLastResult: { x: bigint; y: bigint } | null = null;
-      for (let i = 0; i < numRuns + 1; i++) {
+      for (let i = 0; i < numRuns; i++) {
         const t0 = performance.now();
         cachedLastResult = await compute_bn254_msm_cached(
           ctx,
@@ -165,7 +187,7 @@ export const WarmBn254Benchmark: React.FC<Props> = ({
           false,
         );
         const t1 = performance.now();
-        if (i > 0) cachedTimings.push(t1 - t0);
+        cachedTimings.push(t1 - t0);
       }
       const cachedMedian = median(cachedTimings);
       const cachedCorrect = deepEqual(cachedLastResult, expectedResult);
