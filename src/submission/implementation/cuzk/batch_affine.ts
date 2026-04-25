@@ -29,7 +29,6 @@ import type { GpuContext } from "./gpu_context";
 import { ShaderManager } from "./shader_manager";
 import {
   create_bind_group_layout,
-  create_compute_pipeline,
   execute_pipeline,
 } from "./gpu";
 
@@ -42,9 +41,13 @@ const numbers_to_u8s = (values: number[]): Uint8Array => {
   return buf;
 };
 
-// Cached pipelines keyed by (num_subtasks, num_columns, input_size).
-// Lazily compiled once per (curve, geometry) and reused across MSM
-// calls when a GpuContext is provided.
+// Compile a pipeline with proactive WGSL diagnostic capture.
+//
+// Standard create_compute_pipeline silently drops compile errors into a
+// GPUPipelineError with message "Invalid ShaderModule (unlabeled) is
+// invalid due to a previous error" — useless. We instead create the
+// shader module ourselves, await its compilationInfo to surface the
+// real error message + line number, then build the pipeline.
 const compile_pipeline_for = async (
   device: GPUDevice,
   bindings: Array<"storage" | "read-only-storage" | "uniform">,
@@ -55,26 +58,45 @@ const compile_pipeline_for = async (
   pipeline: GPUComputePipeline;
   layout: GPUBindGroupLayout;
 }> => {
-  if (context === undefined) {
+  const compileOnce = async (): Promise<{
+    pipeline: GPUComputePipeline;
+    bindGroupLayout: GPUBindGroupLayout;
+  }> => {
     const layout = create_bind_group_layout(device, bindings);
-    const pipeline = await create_compute_pipeline(
-      device,
-      [layout],
-      shaderCode,
-      "main",
-    );
-    return { pipeline, layout };
-  }
-  const got = await context.getOrCreatePipeline(cacheKey, async () => {
-    const layout = create_bind_group_layout(device, bindings);
-    const pipeline = await create_compute_pipeline(
-      device,
-      [layout],
-      shaderCode,
-      "main",
-    );
+    const m = device.createShaderModule({ code: shaderCode });
+    const info = await m.getCompilationInfo();
+    let hasError = false;
+    for (const msg of info.messages) {
+      const tag = `[batch-affine ${cacheKey}]`;
+      const where = `line ${msg.lineNum}, col ${msg.linePos}`;
+      const line = `${tag} ${msg.type}: ${msg.message} (${where})`;
+      if (msg.type === "error") {
+        console.error(line);
+        hasError = true;
+      } else {
+        console.warn(line);
+      }
+    }
+    if (hasError) {
+      // Throw with a clear message so the calling try/catch in the UI
+      // surfaces it instead of swallowing into a generic
+      // GPUPipelineError downstream.
+      throw new Error(
+        `WGSL compile failed for ${cacheKey} — see DevTools console`,
+      );
+    }
+    const pipeline = await device.createComputePipelineAsync({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+      compute: { module: m, entryPoint: "main" },
+    });
     return { pipeline, bindGroupLayout: layout };
-  });
+  };
+
+  if (context === undefined) {
+    const r = await compileOnce();
+    return { pipeline: r.pipeline, layout: r.bindGroupLayout };
+  }
+  const got = await context.getOrCreatePipeline(cacheKey, compileOnce);
   return { pipeline: got.pipeline, layout: got.bindGroupLayout };
 };
 
