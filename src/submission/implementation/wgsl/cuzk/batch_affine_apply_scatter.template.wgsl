@@ -40,8 +40,10 @@ var<storage, read_write> running_y: array<BigInt>;
 var<storage, read> pair_target_meta: array<u32>;
 @group(0) @binding(6)
 var<storage, read> inv_deltas: array<BigInt>;
+// Bound as atomic-storage + atomicLoad — see batch_inverse for the
+// rationale (cross-shader visibility of atomicAdd writes).
 @group(0) @binding(7)
-var<storage, read> count_buf: array<u32>;
+var<storage, read_write> count_buf: array<atomic<u32>>;
 
 // params[0] = num_columns
 // params[1] = input_size
@@ -54,7 +56,7 @@ var<uniform> params: vec4<u32>;
 @workgroup_size({{ workgroup_size }})
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let i = global_id.x;
-    let n = count_buf[0];
+    let n = atomicLoad(&count_buf[0]);
     if (i >= n) {
         return;
     }

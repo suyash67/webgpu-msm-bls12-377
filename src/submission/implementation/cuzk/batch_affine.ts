@@ -226,7 +226,7 @@ export const smvp_batch_affine_gpu = async (
       "read-only-storage", // 0 inputs (= pair_delta)
       "storage",           // 1 prefix
       "storage",           // 2 outputs (= pair_inv)
-      "read-only-storage", // 3 count_buf (= pair_counter)
+      "storage",           // 3 count_buf (atomic, atomicLoad)
     ],
     inverse_shader,
     context,
@@ -243,7 +243,7 @@ export const smvp_batch_affine_gpu = async (
       "storage",           // 4 running_y
       "read-only-storage", // 5 pair_target_meta
       "read-only-storage", // 6 inv_deltas
-      "read-only-storage", // 7 count_buf
+      "storage",           // 7 count_buf (atomic, atomicLoad)
       "uniform",           // 8 params
     ],
     apply_shader,

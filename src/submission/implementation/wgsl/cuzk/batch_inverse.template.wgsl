@@ -42,8 +42,15 @@ var<storage, read_write> prefix: array<BigInt>;
 var<storage, read_write> outputs: array<BigInt>;
 
 // count_buf[0] = N (read from the upstream pair_counter).
+//
+// Bound as atomic-storage and read via atomicLoad to guarantee that
+// the value written by the schedule kernel via atomicAdd in the
+// previous compute pass is visible here. Without atomic semantics,
+// some Dawn / Metal implementations have shown cross-shader
+// visibility quirks for buffers re-bound with a different (non-
+// atomic) view.
 @group(0) @binding(3)
-var<storage, read> count_buf: array<u32>;
+var<storage, read_write> count_buf: array<atomic<u32>>;
 
 @compute
 @workgroup_size(1)
@@ -52,7 +59,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
 
-    let n = count_buf[0];
+    let n = atomicLoad(&count_buf[0]);
     if (n == 0u) {
         return;
     }
