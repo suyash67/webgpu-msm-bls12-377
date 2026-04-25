@@ -26,6 +26,7 @@ This document tracks what was implemented in this session, the expected speed-up
 | `0c8d6e3` | **Phase 5b.** Workgroup-level Hillis–Steele scan replaces single-thread-per-subtask scan | scan 37 → ~3-5 ms, transpose stage 38 → ~5 ms, total parallel transpose 12× faster than serial | warm bench |
 | `2721eac` | `bn254_prepare_glv_inputs` CPU helper + 2n-MSM-identity test | building block | `glv_bn254.test.ts` 5/5 |
 | `b9aad62` | **Phase 6.** GLV pipeline integration — `compute_bn254_msm_glv[_with_context]` runs the pipeline with `T=8` (instead of 16), halving SMVP+BPR work | **~1.3–1.4× warm at N=2^16** (SMVP 119–155 → ~60–80 ms; BPR_1 67–92 → ~35–50 ms) | UI: GLV warm panel; `correct=true` |
+| `e9c44f3` | bugfix: derive `num_subtasks` from `chunk_size` (was hard-coded 8 in the GLV override) so smaller GLV inputs auto-adjust to chunk_size=4 → T=32 | safety/correctness | tests green |
 
 **Net expected speed-up** on a warm MSM after all session commits vs. the pre-session baseline: **roughly 2.5–3.5× at N=2^16, 1.5–2.0× at N=2^20**. The session started at **~0.31× BB-MT** at N=2^16 (cached path 327 ms vs BB 102 ms); the parallel transpose chain (`3843af1` + `0c8d6e3`) brought that up to ~0.55× BB; **GLV (`b9aad62`) should push it to ~0.65–0.75× BB**, possibly higher. To **beat** BB outright, one more algorithmic win is needed — most likely **branchless EC for SRS inputs** or **batch affine addition**.
 
@@ -210,6 +211,54 @@ Everything needed to verify tomorrow:
 - [ ] If "cached vs warm" < 1.1× at any N, check that `compute_bn254_msm_cached` is actually hitting the scalars-only shader path — the `[cpu-phases]` log should show `compile_scalars_only_shader` and should **not** show `compile_convert_shader` on repeat calls.
 
 ---
+
+## What to do if GLV `correct=false`
+
+GLV is the most aggressive change in the session and is the most likely
+to surface an issue first time on real hardware. If the warm benchmark
+shows `GLV warm: ... correct=false`, use this checklist before reverting:
+
+1. **Compare hashes of the pre-pipeline data.** Add a `console.log` of
+   `points2n.length`, `scalars2n.length`, and the first 32 bytes of each
+   inside `compute_bn254_msm_glv_with_context` (after the
+   `bn254_prepare_glv_inputs` call). If wrong here, the bug is CPU-side
+   in `bn254_prepare_glv_inputs` or `bn254_glv_decompose` — but those
+   are unit-tested at the algorithm level (5/5 tests pass), so the
+   problem is unlikely to be there.
+
+2. **Diagnostic GLV log shows wrong stage values.** The diagnostic GLV
+   call prints `[gpu-profile]` and `[cpu-phases]`. Sanity-check:
+   `convert_points` should be ~5–10 ms (twice the non-GLV cost since
+   2n inputs); `smvp ×2` should be roughly half the non-GLV `smvp ×4`
+   (T=8 means 2 chunked dispatches instead of 4); `bpr_1 / bpr_2` should
+   each be 1× (T=8 fits in one BPR dispatch); `cpu_horner_total` should
+   be ~half (T=8 means 2048 partials instead of 4096).
+
+3. **Most likely failure: shader template substitution.** The Mustache
+   conditional `{{#use_top_chunk_override}}…{{/use_top_chunk_override}}`
+   in `decompose_scalars_signed_only.template.wgsl` and
+   `convert_point_coords_and_decompose_scalars.template.wgsl` is the
+   single new piece of templating in this commit chain. Print the
+   rendered shader by adding `console.log(c_shader)` in the cold-path
+   branch of `compute_curve_msm` and verify (a) the override line is
+   ABSENT for GLV (the line starting with `chunks_arr[NUM_SUBTASKS - 1] = scalar_bytes[0] >> ...`),
+   (b) the override line is ABSENT for default BN254 (256/16 is also
+   aligned and behaviour is identical to before), (c) the override line
+   is PRESENT for BLS12-377 (253/16 is unaligned).
+
+4. **Most likely failure #2: Apple Metal codegen quirk.** All the
+   shaders shipped before this session had careful workarounds for
+   Dawn/Metal's habit of dropping `Point.z` on certain function-return
+   call sites. The new GLV path does not introduce Point-returning
+   functions, so this should be safe — but if you see strange identity
+   output on Apple Silicon while it works on Linux/Vulkan, file a Metal
+   codegen bug and revert GLV by removing the `compute_bn254_msm_glv`
+   button from the UI; the rest of the pipeline (Phases 0-5) is
+   independent.
+
+5. **Quick revert.** Cherry-pick `git revert b9aad62 e9c44f3` (and
+   `2721eac` if you want to drop the CPU helper too; it's harmless
+   though). Phases 1, 2, 4, 5 stand alone.
 
 ## Known risks / things to watch for
 
