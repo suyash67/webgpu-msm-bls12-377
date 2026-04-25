@@ -488,10 +488,13 @@ const compute_curve_msm = async (
   const num_rows = Math.ceil(input_size / num_columns);
   const effective_scalar_bit_length =
     glv_override?.scalar_bit_length ?? curveConfig.scalarBitLength;
-  const num_chunks_per_scalar = Math.ceil(
-    effective_scalar_bit_length / chunk_size,
-  );
-  const num_subtasks = glv_override?.num_subtasks ?? num_chunks_per_scalar;
+  // Derive num_subtasks from the effective bit length and chunk size.
+  // For default BN254 at large N: 256/16 = 16. For GLV: 128/16 = 8 (or
+  // 128/4 = 32 when n is small enough that chunk_size drops to 4).
+  // The glv_override.num_subtasks field is now informational only — the
+  // actual value is recomputed here so it stays correct under the
+  // chunk_size policy in compute_curve_msm.
+  const num_subtasks = Math.ceil(effective_scalar_bit_length / chunk_size);
 
   // Each pass must use the same GPUDevice and GPUCommandEncoder, or else
   // storage buffers can't be reused across compute passes
