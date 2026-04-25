@@ -20,6 +20,10 @@ import bpr_bls12_377_shader from "../wgsl/cuzk/bpr_bls12_377.template.wgsl";
 import bpr_bn254_shader from "../wgsl/cuzk/bpr_bn254.template.wgsl";
 import batch_inverse_shader from "../wgsl/cuzk/batch_inverse.template.wgsl";
 import batch_affine_apply_shader from "../wgsl/cuzk/batch_affine_apply.template.wgsl";
+import batch_affine_apply_scatter_shader from "../wgsl/cuzk/batch_affine_apply_scatter.template.wgsl";
+import batch_affine_init_shader from "../wgsl/cuzk/batch_affine_init.template.wgsl";
+import batch_affine_schedule_shader from "../wgsl/cuzk/batch_affine_schedule.template.wgsl";
+import batch_affine_finalize_shader from "../wgsl/cuzk/batch_affine_finalize.template.wgsl";
 import fr_pow_funcs from "../wgsl/field/fr_pow.template.wgsl";
 import {
   compute_misc_params,
@@ -375,6 +379,118 @@ export class ShaderManager {
         montgomery_product_funcs,
         field_funcs,
         fr_pow_funcs,
+      },
+    );
+  }
+
+  // Init kernel for the batch-affine SMVP pipeline. One thread per
+  // bucket. Seeds running_x/y from val_idx[row_begin] for non-empty
+  // buckets, sets bucket_active[bucket] = 1 for those, sets cursor
+  // to row_begin + 1 (or row_end for empty buckets).
+  public gen_batch_affine_init_shader(workgroup_size: number): string {
+    return mustache.render(
+      batch_affine_init_shader,
+      {
+        workgroup_size,
+        word_size: this.word_size,
+        num_words: this.num_words,
+        mask: this.mask,
+        two_pow_word_size: this.two_pow_word_size,
+        recompile: this.recompile,
+      },
+      {
+        structs,
+        bigint_funcs,
+      },
+    );
+  }
+
+  // Per-round scheduler for the batch-affine pipeline. One thread per
+  // bucket. If the bucket has unprocessed points, atomically appends a
+  // pair (P=running_sum, Q=next_point, delta=Q.x-P.x, target=bucket)
+  // to the global pair pool and advances the cursor. Skips collisions
+  // (delta == 0) silently — caller assumes SRS-backed inputs.
+  public gen_batch_affine_schedule_shader(workgroup_size: number): string {
+    return mustache.render(
+      batch_affine_schedule_shader,
+      {
+        workgroup_size,
+        word_size: this.word_size,
+        num_words: this.num_words,
+        n0: this.n0,
+        p_limbs: this.p_limbs,
+        r_limbs: this.r_limbs,
+        mask: this.mask,
+        two_pow_word_size: this.two_pow_word_size,
+        recompile: this.recompile,
+      },
+      {
+        structs,
+        bigint_funcs,
+        montgomery_product_funcs,
+        field_funcs,
+      },
+    );
+  }
+
+  // Apply + scatter kernel — applies affine add to each pair using
+  // pre-computed inverse-deltas and writes the result back to
+  // running_x/y[pair_target[i]]. Used in the SMVP pipeline; closes
+  // the per-round loop alongside scheduler + batch_inverse.
+  public gen_batch_affine_apply_scatter_shader(
+    workgroup_size: number,
+  ): string {
+    return mustache.render(
+      batch_affine_apply_scatter_shader,
+      {
+        workgroup_size,
+        word_size: this.word_size,
+        num_words: this.num_words,
+        n0: this.n0,
+        p_limbs: this.p_limbs,
+        r_limbs: this.r_limbs,
+        mask: this.mask,
+        two_pow_word_size: this.two_pow_word_size,
+        recompile: this.recompile,
+      },
+      {
+        structs,
+        bigint_funcs,
+        montgomery_product_funcs,
+        field_funcs,
+      },
+    );
+  }
+
+  // Finalize kernel — consumes per-bucket affine running sums, applies
+  // the signed-bucket negation + j=0/j=1 combine, and writes Jacobian
+  // (X, Y, R) tuples to bucket_x/y/z in the same layout the existing
+  // BPR consumes. Drop-in replacement for the existing SMVP output.
+  public gen_batch_affine_finalize_shader(
+    workgroup_size: number,
+    num_csr_cols: number,
+  ): string {
+    return mustache.render(
+      batch_affine_finalize_shader,
+      {
+        workgroup_size,
+        num_columns: num_csr_cols,
+        half_num_columns: num_csr_cols / 2,
+        word_size: this.word_size,
+        num_words: this.num_words,
+        n0: this.n0,
+        p_limbs: this.p_limbs,
+        r_limbs: this.r_limbs,
+        mask: this.mask,
+        two_pow_word_size: this.two_pow_word_size,
+        recompile: this.recompile,
+      },
+      {
+        structs,
+        bigint_funcs,
+        montgomery_product_funcs,
+        field_funcs,
+        ec_funcs: this.ec_funcs_for_curve(),
       },
     );
   }
