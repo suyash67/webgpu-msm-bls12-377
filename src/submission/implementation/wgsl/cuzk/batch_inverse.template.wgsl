@@ -4,6 +4,15 @@
 {{> field_funcs }}
 {{> fr_pow_funcs }}
 
+// get_r returns Montgomery R (= the integer 1 in Montgomery form). Each
+// main shader defines its own with `r_limbs` substitution; the
+// fr_pow / fr_inv partials in fr_pow_funcs call it.
+fn get_r() -> BigInt {
+    var r: BigInt;
+{{{ r_limbs }}}
+    return r;
+}
+
 // Montgomery's batch-inverse trick on the GPU.
 //
 // Given N input field elements (in Montgomery form), compute their N

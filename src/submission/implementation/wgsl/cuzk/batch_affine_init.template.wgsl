@@ -1,7 +1,12 @@
 {{> structs }}
-{{> bigint_funcs }}
 
 // Init kernel for the batch-affine SMVP pipeline.
+// NOTE: this kernel uses only u32 / BigInt-struct copy operations and
+// does not call any function from `bigint_funcs`, `field_funcs`, or
+// `montgomery_product_funcs`. We therefore omit those partials so the
+// kernel doesn't drag in references to NUM_WORDS / WORD_SIZE / MASK
+// constants (which are defined in `montgomery_product_funcs` and are
+// not needed here).
 //
 // Dispatched ONCE per MSM, covering all T * num_columns buckets across
 // all subtasks. One thread per (subtask, bucket_local) pair.

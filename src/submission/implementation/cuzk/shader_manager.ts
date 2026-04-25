@@ -387,20 +387,22 @@ export class ShaderManager {
   // bucket. Seeds running_x/y from val_idx[row_begin] for non-empty
   // buckets, sets bucket_active[bucket] = 1 for those, sets cursor
   // to row_begin + 1 (or row_end for empty buckets).
+  //
+  // Only `structs` is needed as a partial: this kernel does no field
+  // arithmetic, just BigInt-struct copy and u32 reads/writes. Including
+  // bigint_funcs / montgomery_product_funcs would drag in references
+  // to NUM_WORDS / WORD_SIZE / MASK that are unused here and would
+  // need their defining partials too.
   public gen_batch_affine_init_shader(workgroup_size: number): string {
     return mustache.render(
       batch_affine_init_shader,
       {
         workgroup_size,
-        word_size: this.word_size,
         num_words: this.num_words,
-        mask: this.mask,
-        two_pow_word_size: this.two_pow_word_size,
         recompile: this.recompile,
       },
       {
         structs,
-        bigint_funcs,
       },
     );
   }
