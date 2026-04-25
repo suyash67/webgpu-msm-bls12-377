@@ -270,3 +270,123 @@ shows `GLV warm: ... correct=false`, use this checklist before reverting:
 2. **`maxStorageBufferBindingSize`.** At n=2^20 the bucket buffers already push against the 128 MiB default; nothing in this session allocates more, but GLV pipeline wiring with 2n points would.
 3. **Shader cache key collisions.** Every `getOrCreatePipeline` call site uses a hand-built cache key. I've included curve, stage, workgroup size, num_columns, input_size, and (for BPR) the debug-capture flag. If two callers accidentally produce the same key for different shader sources, the cache will serve the wrong pipeline. I'm confident in the current keys but a mechanical check (hash the shader source into the key) would be safer long-term.
 4. **Scalars-only shader vs unified convert shader.** I've asserted they produce bit-identical `scalar_chunks_sb` output by lifting the same 40-line block verbatim. But browser verification is essential. The UI's `correct=true` check covers this: if cached result == fixture result, the two shaders agree downstream. If cached result differs, the diff between the scalars-only and the original unified shader is the first place to look.
+
+---
+
+## Phase 8 — Batch-affine SMVP (in progress)
+
+This phase is the largest algorithmic change of the session. It replaces SMVP's per-bucket Jacobian mixed-add accumulation with **Montgomery's batch-inverse trick**: every round of bucket reduction performs N independent affine adds sharing **one** field inversion, dropping per-pair cost from `7M + 4S ≈ 11M` (Jacobian mixed-add) to `~6M` once amortised at N ≥ 256.
+
+### What's done (committed)
+
+| Commit | What | Tests |
+|---|---|---|
+| `a0273c0` | Step 1 — CPU reference `batchAffineMSM` + `batchAffineAdd` + `batchInverse`. Pure-TS, validates the algorithm end-to-end against `msmBn254` brute force. | `batch_affine_bn254.test.ts` (19/19) |
+| `e0977ce` | Step 1.5 — empirical bucket-depth diagnostic at N=1k/4k/16k. Confirms per-pair cost = 3.07–3.59 muls (vs Jacobian's 11) — algorithm pencils out at our scale. | `batch_affine_diagnostics.test.ts` |
+| `5eaff32` | Step 2 — `fr_pow.template.wgsl` (Fermat exponentiation) + `batch_inverse.template.wgsl` (single-thread Montgomery batch-inverse kernel). | `batch_inverse_wgsl_transcription.test.ts` (8/8), tested up to N=4096 |
+| `3930e5f` | Step 3a — `batch_affine_apply.template.wgsl`: parallel apply kernel given pre-computed inverses. | `batch_affine_apply_wgsl_transcription.test.ts` (4/4), tested up to N=4096 |
+| `bec0879` | Step 3b — kernel kit: `batch_affine_init`, `batch_affine_schedule`, `batch_affine_apply_scatter`, `batch_affine_finalize`. All wired into `ShaderManager`. | none — algorithms covered by step 1's CPU reference |
+
+**No runtime behaviour change yet — these commits add code only, dispatch nothing.**
+
+### What's left (step 3c — orchestration)
+
+The remaining work is wiring the kernels into a TypeScript dispatch loop inside `compute_curve_msm` (in `submission.ts`) as an **opt-in alternative SMVP path**. Total estimated effort: **3–4 hours** of careful integration work, plus browser validation.
+
+#### Buffer layout
+
+Add the following persistent storage buffers (allocate once in `compute_curve_msm`, sized for the `T × num_columns` workspace):
+
+| Buffer | Type | Size | Purpose |
+|---|---|---|---|
+| `running_x_sb`, `running_y_sb` | `BigInt[]` | `T * num_columns * 80 bytes` (~80 MB at T=16, c=16) | Per-bucket affine running sum. Owns the bucket-sum state across rounds. |
+| `bucket_cursor_sb` | `u32[]` | `T * num_columns * 4` | Cursor into `val_idx` for each bucket. |
+| `bucket_active_sb` | `u32[]` | `T * num_columns * 4` | 0 = empty bucket (skip in finalize), 1 = has a sum. |
+| `pair_p_x_sb`, `pair_p_y_sb`, `pair_q_x_sb`, `pair_q_y_sb`, `pair_delta_sb`, `pair_inv_sb`, `pair_prefix_sb` | `BigInt[]` | `MAX_PAIRS * 80 bytes` (5 MB at MAX_PAIRS = 65536) | Per-round pair pool. Reused across rounds. |
+| `pair_target_sb` | `u32[]` | `MAX_PAIRS * 4` | Bucket each pair belongs to (for scatter). |
+| `pair_counter_sb` | `atomic<u32>` (1 element) | 4 bytes | Atomic slot counter, reset between rounds via `commandEncoder.clearBuffer`. |
+| Three uniform-buffer entries | `vec4<u32>` × 3 | 48 bytes total | One uniform per kernel: init params, schedule params, apply params. |
+
+`MAX_PAIRS` upper bound = number of buckets (every bucket can append at most one pair per round). Pair pool can be sized exactly to that.
+
+#### Dispatch sequence
+
+For each subtask offset (matching the existing `num_subtask_chunk_size = 4` chunking), or for all subtasks at once if memory permits:
+
+```typescript
+// 1. Init: seed running_sum from first point of each bucket.
+//    Workgroups = ceil(T * num_columns / 256), workgroup_size = 256.
+dispatch(initShader);
+
+// 2. Round loop. MAX_ROUNDS is an upper bound on bucket depth; at our
+//    scale max_depth ≤ 10 from the diagnostic, but pad to 16 to be safe.
+const MAX_ROUNDS = 16;
+for (let round = 0; round < MAX_ROUNDS; round++) {
+    // 2a. Reset pair counter.
+    commandEncoder.clearBuffer(pair_counter_sb, 0, 4);
+
+    // 2b. Schedule: each thread tries to append its bucket's next pair.
+    //     Workgroups = ceil(T * num_columns / 256), workgroup_size = 256.
+    dispatch(scheduleShader);
+
+    // 2c. Batch-inverse on the deltas. Single workgroup, workgroup_size = 1.
+    //     Reads pair_count from pair_counter_sb (uniform binding).
+    //     EARLY-EXIT GUARD: if pair_count == 0, kernel returns immediately
+    //     and rounds 2d/2e do nothing useful. Either:
+    //       (a) Use indirect dispatch with pair_counter_sb as the dispatch
+    //           buffer (`dispatchWorkgroupsIndirect`) — clean, no CPU sync.
+    //       (b) Read pair_count back to CPU between rounds, break early.
+    //       (c) Just dispatch all MAX_ROUNDS unconditionally; rounds past
+    //           the actual depth are ~no-ops. Simplest, ~50µs each.
+    dispatch(batchInverseShader);
+
+    // 2d. Apply + scatter: parallel affine add, write back to running_sum.
+    //     Workgroups = ceil(MAX_PAIRS / 256), workgroup_size = 256.
+    dispatch(applyScatterShader);
+}
+
+// 3. Finalize: signed-bucket combine + j=0/j=1 fold + affine→Jacobian.
+//    Geometry = same as the existing SMVP dispatch (id flatten,
+//    bi indexing). Output bucket_x/y/z is bit-identical to the
+//    legacy SMVP output, so BPR doesn't change.
+dispatch(finalizeShader);
+```
+
+#### Wiring into `compute_curve_msm`
+
+1. Add a feature flag (e.g. `use_batch_affine_smvp: boolean` parameter or a `glv_override`-style options object) so the new path is opt-in.
+2. Allocate the new buffers in the same place the existing `bucket_sum_x/y/z` are allocated (look for `bucket_sum_x_sb = create_sb(...)` in `submission.ts`).
+3. Replace the existing SMVP loop (around `submission.ts:707-739`) with `if (use_batch_affine_smvp) { /* new path */ } else { /* existing smvp_gpu loop */ }`.
+4. Add a profiler stage label (`profiler.stage("smvp_batch_affine")`) so the new path's GPU time shows up alongside the existing breakdown.
+5. Add UI button — copy the `compute_bn254_msm_cached` UI variant in `WarmBn254Benchmark.tsx`, call a new entry point `compute_bn254_msm_batch_affine`.
+
+#### Edge cases / known issues
+
+1. **Collision handling.** `batch_affine_schedule` skips pairs with `delta == 0` (P.x == Q.x). For SRS-backed inputs the collision probability is ~2^-256 — assume zero in practice. After step 3c works, add a fallback kernel that handles stuck buckets (cursor not advanced for a round) via a per-bucket scalar Jacobian add. Not blocking for first cut.
+
+2. **Identity pair (P or Q at infinity).** The init kernel handles P-at-infinity via `bucket_active = 0`. Q-at-infinity can't happen because the SRS bases are non-zero and val_idx points only into them. After step 3c works, sanity-check this in the schedule kernel.
+
+3. **MAX_ROUNDS calibration.** The diagnostic showed max bucket depth = 4 at N=2^14 with c=13. At N=2^16 with c=16 (our cold-path scale), expect max depth ≤ 8. Pad MAX_ROUNDS to 16 for safety; revisit after profiling.
+
+4. **Memory pressure.** `running_x/y` workspace at `T * num_columns * 80 = 80 MB` is large. If `maxStorageBufferBindingSize` is hit (default 128 MiB), process subtasks one at a time and shrink the workspace to `num_columns * 80 = 5 MB`.
+
+5. **First-round optimisation.** Round 1 has every non-empty bucket contributing exactly one pair. The diagnostic shows 50% bucket occupancy → 50% of buckets idle that round. Workgroup utilisation will be ~50% on average. Acceptable for first cut; batch-compaction is a follow-up.
+
+#### Validation plan
+
+1. **Small N first.** Run `compute_bn254_msm_batch_affine` with N=64 against `compute_bn254_msm_cached` on the same inputs. Affine results should match bit-for-bit. If not, the bug is in init / scheduler / apply_scatter — check the bucket cursor advancement and the atomic increment.
+
+2. **Production N.** Run at N=2^16. Should match `compute_bn254_msm_cached` (which is the trusted Jacobian path).
+
+3. **Apple Metal.** All EC kernels in this branch have a history of Dawn/Metal codegen quirks (the `Point.z` slot loss documented elsewhere in this file). The apply_scatter kernel returns no `Point` from any function — should be safe — but spot-check on Apple Silicon before declaring victory.
+
+#### Expected speedup
+
+From the diagnostic's per-pair cost analysis:
+- Per-pair work in batch-affine ≈ 6 muls (3 affine-add muls + 2 prefix/walk overhead muls + 0.07 amortised inversion at N=4096).
+- Per-pair work in Jacobian mixed-add = 11 muls (treating S = M).
+- Net: **1.5–1.8× speedup on SMVP arithmetic**.
+- After accounting for memory + dispatch overhead: **SMVP 140 → ~85 ms** at the cold-path operating point.
+
+Combined with batch-affine for BPR_1 (step 4, deferred), this brings cold compute from 277 ms → ~210 ms ≈ **0.55× BB-MT**. To exceed BB by 2-3× still requires `mont_sqr` specialisation and GPU-side Horner aggregation.
+
