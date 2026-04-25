@@ -492,6 +492,7 @@ export class ShaderManager {
         bigint_funcs,
         montgomery_product_funcs,
         field_funcs,
+        fr_pow_funcs,
         ec_funcs: this.ec_funcs_for_curve(),
       },
     );

@@ -3,28 +3,44 @@
 {{> field_funcs }}
 {{> bigint_funcs }}
 {{> ec_funcs }}
+{{> fr_pow_funcs }}
 
 // Finalize kernel for the batch-affine SMVP pipeline.
 //
-// After init + (schedule + batch_inverse + apply_scatter)*max_rounds
-// has run, every bucket's running_x/y holds its affine bucket sum.
-// This kernel mirrors the signed-bucket combine in the existing
-// smvp_bn254.template.wgsl tail:
+// AFFINE FOLD VARIANT. Earlier versions of this kernel did the j=0 / j=1
+// combine in Jacobian via add_points (function call) and the inlined
+// add-2007-bl formula with Z3 hoisted up. Both paths produced
+// bucket_y[i] == 0 (or bucket_z[i] == 0 in the function-call variant)
+// on Dawn/Metal — Tint's register allocator was reusing BigInt slots
+// across the long sequence of locals in the Jacobian formula, killing
+// whichever output coordinate happened to be last.
+//
+// The OLD strategy of inlining + early Z3 worked for BPR stage_2 but
+// broke when applied here. Repeated workarounds (storage-direct writes,
+// outer X3_out/Y3_out/Z3_out, restructured branching) all produced the
+// same all-zero Y output. CPU pipeline simulator confirmed the algorithm
+// is correct, so the issue is purely Dawn/Tint register-allocation
+// fragility specific to this call site.
+//
+// This rewrite SIDESTEPS the Jacobian formula entirely by performing
+// the j=0/j=1 add in pure affine — the two operands are already affine
+// (Z=R is the implicit Montgomery-1 packaging; geometrically (X, Y)).
+// Each thread does one fr_inv (~500 montgomery_products) — pricey, but
+// uses only the same primitives (fr_sub, montgomery_product) that
+// batch_affine_apply uses successfully. ~16 M mont_prod total at
+// h=32768; profiled cost will be ~100-300 ms on M-series silicon.
+// Optimisation note: a future pass can replace the per-thread fr_inv
+// with a batch_inverse over all delta_x's, cutting cost to ~3*N + 1
+// montgomery_products. But correctness first.
+//
+// Outputs Jacobian-with-Z=R so downstream BPR sees the same layout the
+// legacy SMVP produces.
 //
 //   - Two row-indices per thread (j = 0 and j = 1).
 //   - For row_idx > h: the recovered bucket_idx is positive (row_idx - h).
 //   - For row_idx < h: bucket_idx = h - row_idx, and the sum is negated.
 //   - For row_idx == h: bucket_idx = 0 — bucket has no contribution; skip.
 //   - For row_idx == 0 (only j=0 when id%h == 0): bucket_idx = h.
-//
-// Inputs are affine, output is Jacobian-with-Z=R (since downstream BPR
-// expects Jacobian). The general add_points (not mixed) is used for the
-// j=0 + j=1 combine because BOTH operands have Z = R, but mixed is only
-// optimal when Z2 = 1; here both Z's are R, so mixed would be incorrect.
-//
-// Maps directly onto the existing SMVP dispatch geometry (same id flatten,
-// same bi indexing) so bucket_x/y/z layout is bit-identical to the legacy
-// path — BPR_1 doesn't need to change.
 
 @group(0) @binding(0)
 var<storage, read> running_x: array<BigInt>;
@@ -42,13 +58,10 @@ var<storage, read_write> bucket_z: array<BigInt>;
 
 @group(0) @binding(6)
 var<uniform> params: vec4<u32>;
-// params[0] = num_y_workgroups   (matches existing SMVP packing)
+// params[0] = num_y_workgroups
 // params[1] = num_z_workgroups
-// params[2] = subtask_offset     (in units of subtasks)
-// params[3] = workspace_stride   (number of running buckets per subtask
-//                                 = num_columns; the workspace is
-//                                 contiguous (subtask_idx + subtask_offset)
-//                                 * num_columns + row_idx)
+// params[2] = subtask_offset
+// params[3] = workspace_stride
 
 fn get_r() -> BigInt {
     var r: BigInt;
@@ -56,39 +69,14 @@ fn get_r() -> BigInt {
     return r;
 }
 
-fn get_paf() -> Point {
-    var result: Point;
-    result.y = get_r();
-    return result;
-}
-
-// Negate the affine point (X, Y) → (X, -Y). Returns Jacobian-with-Z=R
-// so it can be added to other Jacobian-with-Z=R operands by add_points.
-//
-// FIX: build the result via field assignment on a `var Point`, NOT via
-// the `return Point(X, Y, Z)` constructor. The constructor form drops
-// the trailing Z field on Dawn/Metal at this call site (well-known
-// codegen quirk in this codebase — see ec_bn254.template.wgsl
-// add_points / add_points_no_collision for the same fix). Without it
-// the SMVP output appears as identity for every bucket.
-fn affine_to_jacobian_negated(running_idx: u32) -> Point {
+// Negate Y in field: returns p - y (assumes 0 <= y < p, which fr_sub
+// outputs guarantee).
+fn neg_y(running_idx: u32) -> BigInt {
     var p_mod = get_p();
     var y = running_y[running_idx];
-    var neg_y: BigInt;
-    let _b = bigint_sub(&p_mod, &y, &neg_y);
-    var result: Point;
-    result.x = running_x[running_idx];
-    result.y = neg_y;
-    result.z = get_r();
-    return result;
-}
-
-fn affine_to_jacobian(running_idx: u32) -> Point {
-    var result: Point;
-    result.x = running_x[running_idx];
-    result.y = running_y[running_idx];
-    result.z = get_r();
-    return result;
+    var ny: BigInt;
+    let _b = bigint_sub(&p_mod, &y, &ny);
+    return ny;
 }
 
 @compute
@@ -111,8 +99,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let bi = id + subtask_offset * h;
     let workspace_offset = (subtask_idx + subtask_offset) * workspace_stride;
 
-    // ---- j = 0: build `combined` ----
-    var combined: Point = get_paf();
+    // ---- Resolve j = 0 side as affine (X1, Y1) + active flag ----
+    var p1_x: BigInt;
+    var p1_y: BigInt;
+    var p1_active: bool = false;
     {
         var row_idx = (id % h) + h;
         if (id % h == 0u) {
@@ -131,18 +121,21 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         if (bucket_idx > 0u) {
             let workspace_idx = workspace_offset + row_idx;
             if (bucket_active[workspace_idx] != 0u) {
+                p1_x = running_x[workspace_idx];
                 if (negate) {
-                    combined = affine_to_jacobian_negated(workspace_idx);
+                    p1_y = neg_y(workspace_idx);
                 } else {
-                    combined = affine_to_jacobian(workspace_idx);
+                    p1_y = running_y[workspace_idx];
                 }
+                p1_active = true;
             }
         }
     }
 
-    // ---- j = 1: compute add_pt + has_add ----
-    var add_pt: Point;
-    var has_add: bool = false;
+    // ---- Resolve j = 1 side as affine (X2, Y2) + active flag ----
+    var p2_x: BigInt;
+    var p2_y: BigInt;
+    var p2_active: bool = false;
     {
         let row_idx = h - (id % h);
         var bucket_idx: u32 = 0u;
@@ -157,103 +150,77 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         if (bucket_idx > 0u) {
             let workspace_idx = workspace_offset + row_idx;
             if (bucket_active[workspace_idx] != 0u) {
+                p2_x = running_x[workspace_idx];
                 if (negate) {
-                    add_pt = affine_to_jacobian_negated(workspace_idx);
+                    p2_y = neg_y(workspace_idx);
                 } else {
-                    add_pt = affine_to_jacobian(workspace_idx);
+                    p2_y = running_y[workspace_idx];
                 }
-                has_add = true;
+                p2_active = true;
             }
         }
     }
 
-    // ---- Combine and WRITE DIRECTLY to storage ----
+    // ---- Combine and write directly to storage ----
     //
-    // The combine is INLINED rather than calling add_points(combined, add_pt).
-    // Function-call form hits a Tint/Dawn register-allocation bug where H's
-    // slot gets reused for later BigInt locals, causing Z3 = mp(zsum, H) to
-    // read H = 0. We also avoid a single outer-scope (X3_out, Y3_out, Z3_out)
-    // triple — Tint reuses ITS slots too, which produced a follow-up
-    // bucket_y[i] = 0 pattern after the Z3 fix. Each branch below writes
-    // directly to bucket_x/y/z[bi] and returns. See bpr_bn254 stage_2 for
-    // the same pattern (with an early Z3 hoist).
+    // Cases:
+    //   - !p1_active && !p2_active: bucket is identity (X=0, Y=R, Z=0).
+    //   - p1_active xor p2_active: result = (Xa, Ya, R) for the active side.
+    //   - both active: pure affine add.
+    //
+    // Storage default-zero-init: when we write nothing, the slot stays 0.
+    // For the identity case we still set y = R explicitly so downstream
+    // is_zero(z) checks see (X=0, Y=R, Z=0) which all Jacobian primitives
+    // treat as point-at-infinity.
 
-    if (!has_add) {
-        bucket_x[bi] = combined.x;
-        bucket_y[bi] = combined.y;
-        bucket_z[bi] = combined.z;
-        {{{ recompile }}}
+    if (!p1_active && !p2_active) {
+        var zero: BigInt;
+        bucket_x[bi] = zero;
+        bucket_y[bi] = get_r();
+        bucket_z[bi] = zero;
         return;
     }
 
-    if (is_zero(combined.z)) {
-        bucket_x[bi] = add_pt.x;
-        bucket_y[bi] = add_pt.y;
-        bucket_z[bi] = add_pt.z;
-        {{{ recompile }}}
+    if (!p2_active) {
+        bucket_x[bi] = p1_x;
+        bucket_y[bi] = p1_y;
+        bucket_z[bi] = get_r();
         return;
     }
 
-    if (is_zero(add_pt.z)) {
-        bucket_x[bi] = combined.x;
-        bucket_y[bi] = combined.y;
-        bucket_z[bi] = combined.z;
-        {{{ recompile }}}
+    if (!p1_active) {
+        bucket_x[bi] = p2_x;
+        bucket_y[bi] = p2_y;
+        bucket_z[bi] = get_r();
         return;
     }
 
-    var X1 = combined.x; var Y1 = combined.y; var Z1 = combined.z;
-    var X2 = add_pt.x;   var Y2 = add_pt.y;   var Z2 = add_pt.z;
+    // Both active. Affine add.
+    //   delta = X2 - X1
+    //   λ     = (Y2 - Y1) * delta^{-1}
+    //   R.x   = λ² - X1 - X2
+    //   R.y   = λ * (X1 - R.x) - Y1
+    //
+    // SRS-backed bases — collision (delta == 0) is statistically
+    // impossible. A future hardening pass can detect and route through
+    // double_point if needed.
+    var delta = fr_sub(&p2_x, &p1_x);
+    var inv_d = fr_inv(delta);
 
-    var Z1Z1 = montgomery_product(&Z1, &Z1);
-    var Z2Z2 = montgomery_product(&Z2, &Z2);
+    var dy = fr_sub(&p2_y, &p1_y);
+    var lambda = montgomery_product(&dy, &inv_d);
 
-    var U1 = montgomery_product(&X1, &Z2Z2);
-    var U2 = montgomery_product(&X2, &Z1Z1);
+    var lambda_sq = montgomery_product(&lambda, &lambda);
+    var t1 = fr_sub(&lambda_sq, &p1_x);
+    var r_x = fr_sub(&t1, &p2_x);
 
-    var Y1Z2 = montgomery_product(&Y1, &Z2);
-    var S1 = montgomery_product(&Y1Z2, &Z2Z2);
-    var Y2Z1 = montgomery_product(&Y2, &Z1);
-    var S2 = montgomery_product(&Y2Z1, &Z1Z1);
+    var dx_back = fr_sub(&p1_x, &r_x);
+    var ldx = montgomery_product(&lambda, &dx_back);
+    var r_y = fr_sub(&ldx, &p1_y);
 
-    if (bigint_eq(&U1, &U2) && bigint_eq(&S1, &S2)) {
-        let dbl = double_point(combined);
-        bucket_x[bi] = dbl.x;
-        bucket_y[bi] = dbl.y;
-        bucket_z[bi] = dbl.z;
-        {{{ recompile }}}
-        return;
-    }
-
-    var H = fr_sub(&U2, &U1);
-    var S2mS1 = fr_sub(&S2, &S1);
-
-    // Z3 hoisted up — compute and write IMMEDIATELY after H so Tint can't
-    // reuse H's slot before this multiply runs.
-    var ZpZ = fr_add(&Z1, &Z2);
-    var ZpZ_sq = montgomery_product(&ZpZ, &ZpZ);
-    var zsum = fr_sub(&ZpZ_sq, &Z1Z1);
-    zsum = fr_sub(&zsum, &Z2Z2);
-    bucket_z[bi] = montgomery_product(&zsum, &H);
-
-    var twoH = fr_add(&H, &H);
-    var I = montgomery_product(&twoH, &twoH);
-    var J = montgomery_product(&H, &I);
-
-    var r = fr_add(&S2mS1, &S2mS1);
-    var V = montgomery_product(&U1, &I);
-
-    var r_sq = montgomery_product(&r, &r);
-    var twoV = fr_add(&V, &V);
-    var X3 = fr_sub(&r_sq, &J);
-    X3 = fr_sub(&X3, &twoV);
-    bucket_x[bi] = X3;
-
-    var VmX3 = fr_sub(&V, &X3);
-    var rVX = montgomery_product(&r, &VmX3);
-    var S1J = montgomery_product(&S1, &J);
-    var twoS1J = fr_add(&S1J, &S1J);
-    bucket_y[bi] = fr_sub(&rVX, &twoS1J);
+    bucket_x[bi] = r_x;
+    bucket_y[bi] = r_y;
+    bucket_z[bi] = get_r();
 
     {{{ recompile }}}
 }

@@ -291,7 +291,7 @@ export const smvp_batch_affine_gpu = async (
     ],
     finalize_shader,
     context,
-    `bn254:batch_affine_finalize:v3:${num_columns}:${input_size}:${f_workgroup_size}`,
+    `bn254:batch_affine_finalize:v4-affine:${num_columns}:${input_size}:${f_workgroup_size}`,
   );
 
   cpu_timer?.accumulate(
