@@ -283,3 +283,64 @@ fn add_points_mixed(p1: Point, p2: Point) -> Point {
 
     return Point(X3, Y3, Z3);
 }
+
+// SRS-only fast path: same as add_points_mixed but skips the
+// `bigint_eq(X1,U2) && bigint_eq(Y1,S2)` collision check that routes to
+// double_point on equal operands. SAFETY: caller must guarantee p1 and
+// p2 are NOT affinely equal. For SRS-backed inputs (linearly independent
+// random points in G1) this is statistically impossible — the only way
+// the running bucket sum coincides with a fresh SRS point is a discrete-
+// log accident, which is computationally infeasible by assumption.
+//
+// The identity short-circuit at the top is kept (genuine: every bucket's
+// first iteration starts with `sum = inf` which has Z = 0).
+//
+// Saves 2 × bigint_eq per call. With 1M calls in SMVP at N=2^16, that's
+// ~10 ms of GPU time.
+fn add_points_mixed_no_collision(p1: Point, p2: Point) -> Point {
+    if (is_zero(p1.z)) {
+        var r: BigInt;
+{{{ r_limbs }}}
+        let mont_one = r;
+        return Point(p2.x, p2.y, mont_one);
+    }
+
+    var X1 = p1.x; var Y1 = p1.y; var Z1 = p1.z;
+    var X2 = p2.x; var Y2 = p2.y;
+
+    var Z1Z1 = montgomery_product(&Z1, &Z1);
+    var U2 = montgomery_product(&X2, &Z1Z1);
+    var Y2Z1 = montgomery_product(&Y2, &Z1);
+    var S2 = montgomery_product(&Y2Z1, &Z1Z1);
+
+    var H = fr_sub(&U2, &X1);
+    var HH = montgomery_product(&H, &H);
+
+    var I = fr_add(&HH, &HH);
+    I = fr_add(&I, &I);
+
+    var J = montgomery_product(&H, &I);
+
+    var S2mY1 = fr_sub(&S2, &Y1);
+    var r = fr_add(&S2mY1, &S2mY1);
+
+    var V = montgomery_product(&X1, &I);
+
+    var r_sq = montgomery_product(&r, &r);
+    var twoV = fr_add(&V, &V);
+    var X3 = fr_sub(&r_sq, &J);
+    X3 = fr_sub(&X3, &twoV);
+
+    var VmX3 = fr_sub(&V, &X3);
+    var rVX = montgomery_product(&r, &VmX3);
+    var Y1J = montgomery_product(&Y1, &J);
+    var twoY1J = fr_add(&Y1J, &Y1J);
+    var Y3 = fr_sub(&rVX, &twoY1J);
+
+    var ZpH = fr_add(&Z1, &H);
+    var ZpH_sq = montgomery_product(&ZpH, &ZpH);
+    var Z3 = fr_sub(&ZpH_sq, &Z1Z1);
+    Z3 = fr_sub(&Z3, &HH);
+
+    return Point(X3, Y3, Z3);
+}

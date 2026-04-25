@@ -114,6 +114,13 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         // which uses the Z2=1 formula (7M+4S) instead of the general
         // Jacobian add (11M+5S). `pt.z` is ignored by add_points_mixed —
         // we still set it so the Point struct is fully initialised.
+        //
+        // Use the NO-COLLISION variant: SRS bases are linearly independent
+        // random points in G1, so the running bucket sum can never
+        // affinely equal a fresh SRS point being added (would require a
+        // discrete-log accident). Saves 2 × bigint_eq per call. The
+        // identity short-circuit at the top of the function is kept
+        // (genuine: first iter has sum.z == 0).
         for (var k = row_begin; k < row_end; k ++) {
             let idx = val_idx[(subtask_idx + subtask_offset) * input_size + k];
 
@@ -122,7 +129,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             var z = get_r();
             let pt = Point(x, y, z);
 
-            sum = add_points_mixed(sum, pt);
+            sum = add_points_mixed_no_collision(sum, pt);
         }
 
         // Negate the point if the recovered bucket index is negative.

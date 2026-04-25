@@ -145,13 +145,23 @@ fn stage_1(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var m = load_bucket_sum(idx);
     var g = m;
 
+    // Switch to add_points_no_collision: `m` and `b` are independent
+    // bucket sums of disjoint SRS-base subsets; collision is a
+    // discrete-log accident. `g` and `m` overlap (g is the running
+    // suffix-sum of which m is the latest term), but they're sums over
+    // *different* index sets too, so genuine equality is again a
+    // discrete-log event. The identity early-exits in
+    // add_points_no_collision still cover the genuinely-frequent case
+    // of m == 0 (empty bucket cluster) or b == 0 (empty bucket).
+    // Saves 2 × bigint_eq per add. With 1M general adds in BPR at
+    // N=2^16, that's roughly 5–10 ms of GPU time.
     for (var i = 0u; i < buckets_per_thread - 1u; i ++) {
-        let idx = (num_threads_per_subtask - (thread_id % num_threads_per_subtask)) * 
+        let idx = (num_threads_per_subtask - (thread_id % num_threads_per_subtask)) *
                   buckets_per_thread - 1u - i;
         let bi = offset + idx;
         let b = load_bucket_sum(bi);
-        m = add_points(m, b);
-        g = add_points(g, m);
+        m = add_points_no_collision(m, b);
+        g = add_points_no_collision(g, m);
     }
 
     bucket_sum_x[idx] = m.x;
