@@ -142,6 +142,16 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
 
     // j = 1
+    //
+    // The j=0 / j=1 add is INLINED rather than calling add_points(combined,
+    // add_pt). The function-call form hits a Tint/Dawn register-allocation
+    // bug where H's storage slot is reused for later BigInt locals, causing
+    // Z3 = montgomery_product(zsum, H) to read H = 0 — exactly the
+    // bucket_z[i] = 0 pattern that broke this kernel for every i >= 1.
+    // See bpr_bn254.template.wgsl for the same workaround in stage_2.
+    var X3_out: BigInt = combined.x;
+    var Y3_out: BigInt = combined.y;
+    var Z3_out: BigInt = combined.z;
     {
         let row_idx = h - (id % h);
         var bucket_idx: u32 = 0u;
@@ -162,14 +172,72 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 } else {
                     add_pt = affine_to_jacobian(workspace_idx);
                 }
-                combined = add_points(combined, add_pt);
+
+                if (is_zero(combined.z)) {
+                    X3_out = add_pt.x;
+                    Y3_out = add_pt.y;
+                    Z3_out = add_pt.z;
+                } else if (is_zero(add_pt.z)) {
+                    X3_out = combined.x;
+                    Y3_out = combined.y;
+                    Z3_out = combined.z;
+                } else {
+                    var X1 = combined.x; var Y1 = combined.y; var Z1 = combined.z;
+                    var X2 = add_pt.x;   var Y2 = add_pt.y;   var Z2 = add_pt.z;
+
+                    var Z1Z1 = montgomery_product(&Z1, &Z1);
+                    var Z2Z2 = montgomery_product(&Z2, &Z2);
+
+                    var U1 = montgomery_product(&X1, &Z2Z2);
+                    var U2 = montgomery_product(&X2, &Z1Z1);
+
+                    var Y1Z2 = montgomery_product(&Y1, &Z2);
+                    var S1 = montgomery_product(&Y1Z2, &Z2Z2);
+                    var Y2Z1 = montgomery_product(&Y2, &Z1);
+                    var S2 = montgomery_product(&Y2Z1, &Z1Z1);
+
+                    if (bigint_eq(&U1, &U2) && bigint_eq(&S1, &S2)) {
+                        let dbl = double_point(combined);
+                        X3_out = dbl.x; Y3_out = dbl.y; Z3_out = dbl.z;
+                    } else {
+                        var H = fr_sub(&U2, &U1);
+                        var S2mS1 = fr_sub(&S2, &S1);
+
+                        // Z3 computed up-front, before H goes "cold" through
+                        // many subsequent BigInt locals — keeps Tint from
+                        // reusing H's register. See BPR for the same fix.
+                        var ZpZ = fr_add(&Z1, &Z2);
+                        var ZpZ_sq = montgomery_product(&ZpZ, &ZpZ);
+                        var zsum = fr_sub(&ZpZ_sq, &Z1Z1);
+                        zsum = fr_sub(&zsum, &Z2Z2);
+                        Z3_out = montgomery_product(&zsum, &H);
+
+                        var twoH = fr_add(&H, &H);
+                        var I = montgomery_product(&twoH, &twoH);
+                        var J = montgomery_product(&H, &I);
+
+                        var r = fr_add(&S2mS1, &S2mS1);
+                        var V = montgomery_product(&U1, &I);
+
+                        var r_sq = montgomery_product(&r, &r);
+                        var twoV = fr_add(&V, &V);
+                        X3_out = fr_sub(&r_sq, &J);
+                        X3_out = fr_sub(&X3_out, &twoV);
+
+                        var VmX3 = fr_sub(&V, &X3_out);
+                        var rVX = montgomery_product(&r, &VmX3);
+                        var S1J = montgomery_product(&S1, &J);
+                        var twoS1J = fr_add(&S1J, &S1J);
+                        Y3_out = fr_sub(&rVX, &twoS1J);
+                    }
+                }
             }
         }
     }
 
-    bucket_x[bi] = combined.x;
-    bucket_y[bi] = combined.y;
-    bucket_z[bi] = combined.z;
+    bucket_x[bi] = X3_out;
+    bucket_y[bi] = Y3_out;
+    bucket_z[bi] = Z3_out;
 
     {{{ recompile }}}
 }
