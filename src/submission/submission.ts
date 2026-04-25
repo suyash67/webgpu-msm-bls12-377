@@ -1382,9 +1382,11 @@ const transpose_gpu_parallel = async (
     timestampWritesCount,
   );
 
-  // Phase 2: scan. T threads, each does an in-place exclusive prefix sum
-  // over its (n_cols + 1)-element slice. Workgroup size = num_subtasks
-  // (small enough to fit a single workgroup; runs as one dispatch).
+  // Phase 2: scan. ONE workgroup of 256 threads PER subtask. Each
+  // workgroup runs a chunked Hillis–Steele inclusive scan over its
+  // (n_cols + 1)-element slice. The previous single-thread-per-subtask
+  // scan measured 37 ms at N=2^16; a proper workgroup scan should drop
+  // it under 5 ms.
   cpu_timer?.mark("compile_xpose_scan_begin");
   const scan_pipe = await compile_pipeline_cached(
     device,
@@ -1392,7 +1394,7 @@ const transpose_gpu_parallel = async (
     scanShader,
     "main",
     context,
-    `${curveId}:transpose_scan:${num_subtasks}:${chunk_size}:${num_subtasks}`,
+    `${curveId}:transpose_scan_v2:${chunk_size}:${num_subtasks}:${num_columns}`,
   );
   cpu_timer?.phaseFrom(
     "compile_transpose_scan_shader",
@@ -1406,8 +1408,8 @@ const transpose_gpu_parallel = async (
     commandEncoder,
     scan_pipe.pipeline,
     scan_bg,
-    1, // x
-    1, // y — workgroup_size=num_subtasks covers it
+    num_subtasks, // T workgroups, one per subtask
+    1,
     1,
     timestampWritesScan,
   );
