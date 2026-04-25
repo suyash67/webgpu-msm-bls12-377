@@ -11,6 +11,9 @@ import ec_bn254_funcs from "../wgsl/curve/ec_bn254.template.wgsl";
 import barrett_funcs from "../wgsl/cuzk/barrett.template.wgsl";
 import montgomery_product_funcs from "../wgsl/montgomery/mont_pro_product.template.wgsl";
 import transpose_serial_shader from "../wgsl/cuzk/transpose_serial.wgsl";
+import transpose_parallel_count_shader from "../wgsl/cuzk/transpose_parallel_count.template.wgsl";
+import transpose_parallel_scan_shader from "../wgsl/cuzk/transpose_parallel_scan.template.wgsl";
+import transpose_parallel_scatter_shader from "../wgsl/cuzk/transpose_parallel_scatter.template.wgsl";
 import smvp_bls12_377_shader from "../wgsl/cuzk/smvp_bls12_377.template.wgsl";
 import smvp_bn254_shader from "../wgsl/cuzk/smvp_bn254.template.wgsl";
 import bpr_bls12_377_shader from "../wgsl/cuzk/bpr_bls12_377.template.wgsl";
@@ -236,6 +239,31 @@ export class ShaderManager {
       {},
     );
     return shaderCode;
+  }
+
+  // Three-phase parallel transpose: count + scan + scatter. Replaces the
+  // single-thread-per-subtask serial transpose for inputs where it
+  // matters (the serial version measured ~65 ms at N=2^16 — a quarter
+  // of total GPU time at that size).
+  public gen_transpose_count_shader(workgroup_size: number): string {
+    return mustache.render(transpose_parallel_count_shader, {
+      workgroup_size,
+      recompile: this.recompile,
+    });
+  }
+
+  public gen_transpose_scan_shader(workgroup_size: number): string {
+    return mustache.render(transpose_parallel_scan_shader, {
+      workgroup_size,
+      recompile: this.recompile,
+    });
+  }
+
+  public gen_transpose_scatter_shader(workgroup_size: number): string {
+    return mustache.render(transpose_parallel_scatter_shader, {
+      workgroup_size,
+      recompile: this.recompile,
+    });
   }
 
   // Pick the EC-functions partial for the configured curve.

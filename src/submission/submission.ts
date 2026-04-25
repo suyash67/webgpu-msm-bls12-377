@@ -510,25 +510,60 @@ const compute_curve_msm = async (
   const bucket_sum_y_sb = create_sb(device, bucket_sum_coord_bytelength);
   const bucket_sum_z_sb = create_sb(device, bucket_sum_coord_bytelength);
 
-  // Transpose
+  // Transpose. BN254 uses the three-phase parallel transpose (count + scan
+  // + scatter); BLS12-377 stays on the serial-per-subtask path. The serial
+  // path measured ~65 ms at N=2^16 (a quarter of total GPU time at that
+  // size); the parallel path collapses the n*T count and scatter passes
+  // to ~1M threads.
   cpu_timer.mark("transpose_host_begin");
-  const transpose_shader = shaderManager.gen_transpose_shader(num_subtasks);
-  const { all_csc_col_ptr_sb, all_csc_val_idxs_sb } = await transpose_gpu(
-    transpose_shader,
-    device,
-    commandEncoder,
-    input_size,
-    num_columns,
-    num_rows,
-    num_subtasks,
-    scalar_chunks_sb,
-    false,
-    profiler.stage("transpose"),
-    cpu_timer,
-    context,
-    curveConfig.id,
-    chunk_size,
-  );
+  let all_csc_col_ptr_sb: GPUBuffer;
+  let all_csc_val_idxs_sb: GPUBuffer;
+  if (curveConfig.id === "bn254") {
+    const countShader = shaderManager.gen_transpose_count_shader(64);
+    const scanShader = shaderManager.gen_transpose_scan_shader(num_subtasks);
+    const scatterShader = shaderManager.gen_transpose_scatter_shader(64);
+    const out = await transpose_gpu_parallel(
+      countShader,
+      scanShader,
+      scatterShader,
+      device,
+      commandEncoder,
+      input_size,
+      num_columns,
+      num_rows,
+      num_subtasks,
+      scalar_chunks_sb,
+      cpu_timer,
+      context,
+      curveConfig.id,
+      chunk_size,
+      profiler.stage("transpose_count"),
+      profiler.stage("transpose_scan"),
+      profiler.stage("transpose_scatter"),
+    );
+    all_csc_col_ptr_sb = out.all_csc_col_ptr_sb;
+    all_csc_val_idxs_sb = out.all_csc_val_idxs_sb;
+  } else {
+    const transpose_shader = shaderManager.gen_transpose_shader(num_subtasks);
+    const out = await transpose_gpu(
+      transpose_shader,
+      device,
+      commandEncoder,
+      input_size,
+      num_columns,
+      num_rows,
+      num_subtasks,
+      scalar_chunks_sb,
+      false,
+      profiler.stage("transpose"),
+      cpu_timer,
+      context,
+      curveConfig.id,
+      chunk_size,
+    );
+    all_csc_col_ptr_sb = out.all_csc_col_ptr_sb;
+    all_csc_val_idxs_sb = out.all_csc_val_idxs_sb;
+  }
   cpu_timer.phaseFrom("transpose_host_total", "transpose_host_begin");
 
   // Calculate the number of workgroups for the SMVP stage
@@ -1255,6 +1290,168 @@ const decompose_scalars_only_gpu = async (
   );
 
   return scalar_chunks_sb;
+};
+
+/**
+ * Three-phase parallel CSR→CSC transpose: count → scan → scatter.
+ *
+ * Replaces the single-thread-per-subtask serial transpose
+ * (transpose_serial.wgsl) for the BN254 hot path. The serial variant
+ * measured ~65 ms of GPU time at N=2^16 — a quarter of total GPU time
+ * at that size — because it dispatches only T threads (16 at s=16) and
+ * each does O(n) sequential work. The parallel variant moves the
+ * O(n*T) count and scatter passes to n*T threads (≈1M at N=2^16) and
+ * keeps the prefix-sum scan in T threads, which is fine because each
+ * scan is ~O(n_cols+1) ≈ 65k ops, ~1 ms total at T=16.
+ *
+ * Bit-for-bit equivalent CSR→CSC mapping to the serial version, modulo
+ * within-column ordering (parallel scatter delivers points in
+ * thread-arrival order rather than i-ascending order). SMVP iterates
+ * the entire bucket and is order-independent, so this is invisible
+ * downstream.
+ */
+const transpose_gpu_parallel = async (
+  countShader: string,
+  scanShader: string,
+  scatterShader: string,
+  device: GPUDevice,
+  commandEncoder: GPUCommandEncoder,
+  input_size: number,
+  num_columns: number,
+  num_rows: number,
+  num_subtasks: number,
+  scalar_chunks_sb: GPUBuffer,
+  cpu_timer: CpuTimer | undefined,
+  context: GpuContext | undefined,
+  curveId: string,
+  chunk_size: number,
+  timestampWritesCount?: GPUComputePassTimestampWrites,
+  timestampWritesScan?: GPUComputePassTimestampWrites,
+  timestampWritesScatter?: GPUComputePassTimestampWrites,
+): Promise<{
+  all_csc_col_ptr_sb: GPUBuffer;
+  all_csc_val_idxs_sb: GPUBuffer;
+}> => {
+  const all_csc_col_ptr_sb = create_sb(
+    device,
+    num_subtasks * (num_columns + 1) * 4,
+  );
+  const all_csc_val_idxs_sb = create_sb(device, scalar_chunks_sb.size);
+  const all_curr_sb = create_sb(device, num_subtasks * num_columns * 4);
+
+  const params_bytes = numbers_to_u8s_for_gpu([
+    num_rows,
+    num_columns,
+    input_size,
+  ]);
+  const params_ub = create_and_write_ub(device, params_bytes);
+
+  // Workgroup shape: 64 threads in X (one per input index), one wg per subtask
+  // in Y. Allows max parallelism for count/scatter while keeping each row's
+  // work fits in a single wg's hardware allocation.
+  const phase_workgroup_size = 64;
+  const phase_x_workgroups = Math.ceil(input_size / phase_workgroup_size);
+  const phase_y_workgroups = num_subtasks;
+
+  // Phase 1: count. n*T threads, each atomicAdd to the column counter.
+  cpu_timer?.mark("compile_xpose_count_begin");
+  const count_pipe = await compile_pipeline_cached(
+    device,
+    ["read-only-storage", "storage", "uniform"],
+    countShader,
+    "main",
+    context,
+    `${curveId}:transpose_count:${phase_workgroup_size}:${chunk_size}:${num_subtasks}:${input_size}`,
+  );
+  cpu_timer?.phaseFrom(
+    "compile_transpose_count_shader",
+    "compile_xpose_count_begin",
+  );
+  const count_bg = create_bind_group(device, count_pipe.bindGroupLayout, [
+    scalar_chunks_sb,
+    all_csc_col_ptr_sb,
+    params_ub,
+  ]);
+  execute_pipeline(
+    commandEncoder,
+    count_pipe.pipeline,
+    count_bg,
+    phase_x_workgroups,
+    phase_y_workgroups,
+    1,
+    timestampWritesCount,
+  );
+
+  // Phase 2: scan. T threads, each does an in-place exclusive prefix sum
+  // over its (n_cols + 1)-element slice. Workgroup size = num_subtasks
+  // (small enough to fit a single workgroup; runs as one dispatch).
+  cpu_timer?.mark("compile_xpose_scan_begin");
+  const scan_pipe = await compile_pipeline_cached(
+    device,
+    ["storage", "uniform"],
+    scanShader,
+    "main",
+    context,
+    `${curveId}:transpose_scan:${num_subtasks}:${chunk_size}:${num_subtasks}`,
+  );
+  cpu_timer?.phaseFrom(
+    "compile_transpose_scan_shader",
+    "compile_xpose_scan_begin",
+  );
+  const scan_bg = create_bind_group(device, scan_pipe.bindGroupLayout, [
+    all_csc_col_ptr_sb,
+    params_ub,
+  ]);
+  execute_pipeline(
+    commandEncoder,
+    scan_pipe.pipeline,
+    scan_bg,
+    1, // x
+    1, // y — workgroup_size=num_subtasks covers it
+    1,
+    timestampWritesScan,
+  );
+
+  // Phase 3: scatter. n*T threads, each looks up its column's offset and
+  // its slot within that column (via atomicAdd on all_curr), then writes
+  // its index into all_csc_val_idxs.
+  cpu_timer?.mark("compile_xpose_scatter_begin");
+  const scatter_pipe = await compile_pipeline_cached(
+    device,
+    [
+      "read-only-storage",
+      "read-only-storage",
+      "storage",
+      "storage",
+      "uniform",
+    ],
+    scatterShader,
+    "main",
+    context,
+    `${curveId}:transpose_scatter:${phase_workgroup_size}:${chunk_size}:${num_subtasks}:${input_size}`,
+  );
+  cpu_timer?.phaseFrom(
+    "compile_transpose_scatter_shader",
+    "compile_xpose_scatter_begin",
+  );
+  const scatter_bg = create_bind_group(device, scatter_pipe.bindGroupLayout, [
+    scalar_chunks_sb,
+    all_csc_col_ptr_sb,
+    all_csc_val_idxs_sb,
+    all_curr_sb,
+    params_ub,
+  ]);
+  execute_pipeline(
+    commandEncoder,
+    scatter_pipe.pipeline,
+    scatter_bg,
+    phase_x_workgroups,
+    phase_y_workgroups,
+    1,
+    timestampWritesScatter,
+  );
+
+  return { all_csc_col_ptr_sb, all_csc_val_idxs_sb };
 };
 
 /*
