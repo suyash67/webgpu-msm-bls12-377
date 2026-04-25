@@ -32,8 +32,12 @@ var<storage, read_write> running_x: array<BigInt>;
 @group(0) @binding(4)
 var<storage, read_write> running_y: array<BigInt>;
 
+// pair_target_meta packs (bucket_global, q_cursor) per pair as TWO u32s.
+//   pair_target_meta[2*i]     = bucket_global
+//   pair_target_meta[2*i + 1] = q_cursor
+// See batch_affine_schedule.template.wgsl for the rationale.
 @group(0) @binding(5)
-var<storage, read> pair_target_meta: array<vec2<u32>>;
+var<storage, read> pair_target_meta: array<u32>;
 @group(0) @binding(6)
 var<storage, read> inv_deltas: array<BigInt>;
 @group(0) @binding(7)
@@ -58,10 +62,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let num_columns = params[0];
     let input_size = params[1];
 
-    // NOTE: `meta`, `target` are WGSL reserved keywords. `pair_info` is safe.
-    let pair_info = pair_target_meta[i];
-    let bucket_global = pair_info.x;
-    let q_cursor = pair_info.y;
+    let bucket_global = pair_target_meta[2u * i];
+    let q_cursor = pair_target_meta[2u * i + 1u];
 
     let subtask_idx = bucket_global / num_columns;
     let vi_offset = subtask_idx * input_size;

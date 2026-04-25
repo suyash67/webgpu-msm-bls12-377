@@ -43,13 +43,14 @@ var<storage, read> running_x: array<BigInt>;
 var<storage, read_write> bucket_cursor: array<u32>;
 @group(0) @binding(5)
 var<storage, read_write> pair_delta: array<BigInt>;
-// pair_target_meta[i] = vec2<u32>(bucket_global, q_cursor)
-//   bucket_global  identifies the destination of the pair sum.
-//   q_cursor       is the value of bucket_cursor[bucket_global] BEFORE
-//                  this kernel incremented it — i.e. the val_idx slot
-//                  apply_scatter must read to recover Q.
+// pair_target_meta packs (bucket_global, q_cursor) per pair as TWO u32s.
+//   pair_target_meta[2*i]     = bucket_global
+//   pair_target_meta[2*i + 1] = q_cursor
+// Stored as array<u32> rather than array<vec2<u32>> to sidestep
+// occasional Dawn/Metal layout quirks with 8-byte vector elements
+// in storage buffers. The on-disk byte layout is identical.
 @group(0) @binding(6)
-var<storage, read_write> pair_target_meta: array<vec2<u32>>;
+var<storage, read_write> pair_target_meta: array<u32>;
 @group(0) @binding(7)
 var<storage, read_write> pair_counter: array<atomic<u32>>;
 
@@ -111,7 +112,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let slot = atomicAdd(&pair_counter[0], 1u);
 
     pair_delta[slot] = delta;
-    pair_target_meta[slot] = vec2<u32>(bucket_global, cursor);
+    pair_target_meta[2u * slot] = bucket_global;
+    pair_target_meta[2u * slot + 1u] = cursor;
     bucket_cursor[bucket_global] = cursor + 1u;
 
     {{{ recompile }}}
