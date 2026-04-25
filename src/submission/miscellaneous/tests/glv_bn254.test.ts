@@ -19,7 +19,26 @@ import {
   BN254_BETA,
   BN254_GLV_SCALAR_BITS,
   bn254_glv_decompose,
+  bn254_prepare_glv_inputs,
 } from "../../implementation/cuzk/glv_bn254";
+import {
+  addBn254Points,
+  createBn254AffinePoint,
+  msmBn254,
+  scalarMultBn254Point,
+  Bn254Point,
+  BN254_ZERO,
+} from "../../implementation/cuzk/bn254";
+import { bigIntsToBufferLE } from "../../../reference/webgpu/utils";
+
+// LE-bytes → bigint, mirroring the layout produced by bigIntsToBufferLE.
+const readLE = (buf: Buffer, offset: number, len: number): bigint => {
+  let v = BigInt(0);
+  for (let i = len - 1; i >= 0; i--) {
+    v = (v << BigInt(8)) | BigInt(buf[offset + i]);
+  }
+  return v;
+};
 
 describe("BN254 GLV endomorphism", () => {
   test("LAMBDA is a primitive cube root of unity in Fr", () => {
@@ -61,6 +80,57 @@ describe("BN254 GLV endomorphism", () => {
       const reassembled = ((k1 + k2 * BN254_LAMBDA) % r + r) % r;
       expect(reassembled).toBe(k);
     }
+  });
+
+  test("bn254_prepare_glv_inputs: 2n MSM identity matches the original n MSM", () => {
+    // Build n random (P_i, k_i) pairs.
+    const n = 8;
+    const G = createBn254AffinePoint(BigInt(1), BigInt(2), BigInt(1));
+    const points: Bn254Point[] = [];
+    const scalars: bigint[] = [];
+    for (let i = 0; i < n; i++) {
+      const k_base = BigInt(7 * i + 11);
+      points.push(scalarMultBn254Point(G, k_base));
+      scalars.push(BigInt(`0x${(i * 12345 + 67).toString(16)}deadbeefcafebabe1234567890abcdef`) % BN254_R);
+    }
+
+    // Reference MSM via the existing CPU helper.
+    const expected = msmBn254(points, scalars);
+
+    // Pack inputs into the byte layout that bn254_prepare_glv_inputs
+    // expects: rawPoints = [x0, y0, x1, y1, ...] in 32-byte LE chunks.
+    const xy: bigint[] = [];
+    for (const p of points) {
+      xy.push(p.x);
+      xy.push(p.y);
+    }
+    const rawPoints = bigIntsToBufferLE(xy, 256);
+    const rawScalars = bigIntsToBufferLE(scalars, 256);
+
+    const { points2n, scalars2n } = bn254_prepare_glv_inputs(
+      rawPoints,
+      rawScalars,
+    );
+
+    // Sanity: 2n entries on each side.
+    expect(points2n.length).toBe(2 * n * 32 * 2);
+    expect(scalars2n.length).toBe(2 * n * 16);
+
+    // Sum of (effective_point[2i] · |k1_i|) + (effective_point[2i+1] · |k2_i|)
+    // should equal the original MSM result.
+    let acc: Bn254Point = BN254_ZERO;
+    for (let pos = 0; pos < 2 * n; pos++) {
+      const xOff = pos * 64;
+      const yOff = xOff + 32;
+      const px = readLE(points2n, xOff, 32);
+      const py = readLE(points2n, yOff, 32);
+      const point: Bn254Point = createBn254AffinePoint(px, py, BigInt(1));
+      const sBytes = readLE(scalars2n, pos * 16, 16);
+      const term = scalarMultBn254Point(point, sBytes);
+      acc = addBn254Points(acc, term);
+    }
+    expect(acc.x).toBe(expected.x);
+    expect(acc.y).toBe(expected.y);
   });
 
   test("decomposition produces short scalars (<= 128 bits absolute)", () => {

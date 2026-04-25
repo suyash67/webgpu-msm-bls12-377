@@ -95,3 +95,101 @@ export const bn254_glv_decompose = (k: bigint): { k1: bigint; k2: bigint } => {
 
 /** Max absolute bit-length of |ki| across all k ∈ [0, r). Empirically 126. */
 export const BN254_GLV_SCALAR_BITS = 128;
+
+/**
+ * Build the GLV-doubled inputs for `compute_bn254_msm_glv`.
+ *
+ * For each (P_i, k_i) pair, decompose k_i = k1_i + k2_i·LAMBDA (mod r)
+ * and emit two (point, scalar) pairs:
+ *
+ *   pos 2i:    (sign(k1_i)·P_i,    |k1_i|)
+ *   pos 2i+1:  (sign(k2_i)·phi(P_i), |k2_i|)
+ *
+ * Signs are absorbed into the points (negate Y when the scalar is
+ * negative) so the GPU side only ever sees unsigned 128-bit
+ * absolute-value scalars. Output:
+ *
+ *   - `points2n`  : 2n × (coord_bytes × 2) bytes — same layout as the
+ *                   regular MSM input (alternating x, y per point).
+ *   - `scalars2n` : 2n × 16 bytes (each scalar is a 128-bit LE unsigned
+ *                   integer, no top padding).
+ *
+ * Buffer layout matches what the existing pipeline reads, with the
+ * sole difference being scalar byte length (16 vs 32). The caller must
+ * tell `compute_curve_msm` to interpret scalars as 128-bit via a
+ * `scalar_byte_length_override` argument.
+ */
+export const bn254_prepare_glv_inputs = (
+  rawPoints: Buffer,
+  rawScalars: Buffer,
+): { points2n: Buffer; scalars2n: Buffer } => {
+  const COORD_BYTES = 32; // BN254
+  const SCALAR_BYTES_IN = 32;
+  const SCALAR_BYTES_OUT = 16; // 128-bit unsigned
+
+  const n = rawScalars.length / SCALAR_BYTES_IN;
+  if (n * SCALAR_BYTES_IN !== rawScalars.length) {
+    throw new Error("bn254_prepare_glv_inputs: scalars buffer not 32-byte aligned");
+  }
+  if (rawPoints.length !== n * COORD_BYTES * 2) {
+    throw new Error(
+      `bn254_prepare_glv_inputs: expected ${n * COORD_BYTES * 2} bytes of points, got ${rawPoints.length}`,
+    );
+  }
+
+  const points2n = Buffer.alloc(2 * n * COORD_BYTES * 2);
+  const scalars2n = Buffer.alloc(2 * n * SCALAR_BYTES_OUT);
+
+  // LE-bytes ↔ bigint helpers for this layout.
+  const readLE = (buf: Buffer, offset: number, len: number): bigint => {
+    let v = BigInt(0);
+    for (let i = len - 1; i >= 0; i--) {
+      v = (v << BigInt(8)) | BigInt(buf[offset + i]);
+    }
+    return v;
+  };
+  const writeLE = (
+    buf: Buffer,
+    offset: number,
+    len: number,
+    value: bigint,
+  ): void => {
+    let v = value;
+    for (let i = 0; i < len; i++) {
+      buf[offset + i] = Number(v & BigInt(0xff));
+      v >>= BigInt(8);
+    }
+  };
+
+  for (let i = 0; i < n; i++) {
+    const k = readLE(rawScalars, i * SCALAR_BYTES_IN, SCALAR_BYTES_IN);
+    const { k1, k2 } = bn254_glv_decompose(k);
+
+    const px = readLE(rawPoints, i * COORD_BYTES * 2, COORD_BYTES);
+    const py = readLE(rawPoints, i * COORD_BYTES * 2 + COORD_BYTES, COORD_BYTES);
+
+    // P_i with sign of k1 absorbed.
+    const k1_neg = k1 < BigInt(0);
+    const k1_abs = k1_neg ? -k1 : k1;
+    const py_signed = k1_neg ? (BN254_Q - py) % BN254_Q : py;
+    writeLE(points2n, 2 * i * COORD_BYTES * 2, COORD_BYTES, px);
+    writeLE(points2n, 2 * i * COORD_BYTES * 2 + COORD_BYTES, COORD_BYTES, py_signed);
+    writeLE(scalars2n, 2 * i * SCALAR_BYTES_OUT, SCALAR_BYTES_OUT, k1_abs);
+
+    // phi(P_i) with sign of k2 absorbed. phi(x, y) = (BETA · x, y).
+    const phi_x = (px * BN254_BETA) % BN254_Q;
+    const k2_neg = k2 < BigInt(0);
+    const k2_abs = k2_neg ? -k2 : k2;
+    const phi_y_signed = k2_neg ? (BN254_Q - py) % BN254_Q : py;
+    writeLE(points2n, (2 * i + 1) * COORD_BYTES * 2, COORD_BYTES, phi_x);
+    writeLE(
+      points2n,
+      (2 * i + 1) * COORD_BYTES * 2 + COORD_BYTES,
+      COORD_BYTES,
+      phi_y_signed,
+    );
+    writeLE(scalars2n, (2 * i + 1) * SCALAR_BYTES_OUT, SCALAR_BYTES_OUT, k2_abs);
+  }
+
+  return { points2n, scalars2n };
+};
