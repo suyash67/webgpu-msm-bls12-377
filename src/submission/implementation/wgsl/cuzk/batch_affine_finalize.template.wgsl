@@ -64,16 +64,31 @@ fn get_paf() -> Point {
 
 // Negate the affine point (X, Y) → (X, -Y). Returns Jacobian-with-Z=R
 // so it can be added to other Jacobian-with-Z=R operands by add_points.
+//
+// FIX: build the result via field assignment on a `var Point`, NOT via
+// the `return Point(X, Y, Z)` constructor. The constructor form drops
+// the trailing Z field on Dawn/Metal at this call site (well-known
+// codegen quirk in this codebase — see ec_bn254.template.wgsl
+// add_points / add_points_no_collision for the same fix). Without it
+// the SMVP output appears as identity for every bucket.
 fn affine_to_jacobian_negated(running_idx: u32) -> Point {
     var p_mod = get_p();
     var y = running_y[running_idx];
     var neg_y: BigInt;
     let _b = bigint_sub(&p_mod, &y, &neg_y);
-    return Point(running_x[running_idx], neg_y, get_r());
+    var result: Point;
+    result.x = running_x[running_idx];
+    result.y = neg_y;
+    result.z = get_r();
+    return result;
 }
 
 fn affine_to_jacobian(running_idx: u32) -> Point {
-    return Point(running_x[running_idx], running_y[running_idx], get_r());
+    var result: Point;
+    result.x = running_x[running_idx];
+    result.y = running_y[running_idx];
+    result.z = get_r();
+    return result;
 }
 
 @compute
