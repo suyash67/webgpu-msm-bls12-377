@@ -85,14 +85,20 @@ export const read_from_gpu = async (
   // Finish encoding commands and submit to GPU device command queue
   device.queue.submit([commandEncoder.finish()]);
 
-  // Map staging buffers to read results back to JS
-  const data = [];
+  // Kick off all mapAsync calls IN PARALLEL, then await in a Promise.all.
+  // Sequential awaits would serialize the latency: each mapAsync call has
+  // to round-trip through the WebGPU implementation's internal scheduler
+  // even though the GPU work has all completed by the time the second
+  // and third resolve. Browsers (Chrome's Dawn in particular) batch
+  // map-readiness notifications, so issuing them all at once and awaiting
+  // a single Promise.all collapses three round-trips into one wait.
+  const map_promises = staging_buffers.map((b) =>
+    b.mapAsync(GPUMapMode.READ, 0, b.size),
+  );
+  await Promise.all(map_promises);
+
+  const data: Uint8Array[] = [];
   for (let i = 0; i < staging_buffers.length; i++) {
-    await staging_buffers[i].mapAsync(
-      GPUMapMode.READ,
-      0,
-      staging_buffers[i].size,
-    );
     const result_data = staging_buffers[i]
       .getMappedRange(0, staging_buffers[i].size)
       .slice(0);
