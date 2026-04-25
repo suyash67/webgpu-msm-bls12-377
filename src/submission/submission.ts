@@ -42,7 +42,10 @@ import {
   precompute_bn254_bases,
 } from "./implementation/cuzk/cached_bases";
 import { bn254_prepare_glv_inputs } from "./implementation/cuzk/glv_bn254";
-import { smvp_batch_affine_gpu } from "./implementation/cuzk/batch_affine";
+import {
+  smvp_batch_affine_gpu,
+  type BatchAffineDebug,
+} from "./implementation/cuzk/batch_affine";
 import {
   u8s_to_bigints,
   u8s_to_numbers,
@@ -750,6 +753,9 @@ const compute_curve_msm = async (
         "use_batch_affine_smvp is currently BN254-only.",
       );
     }
+    // Debug capture: log ONLY for the diagnostic call (log_result=true).
+    // Skips the cost in timed warm runs.
+    const ba_debug: BatchAffineDebug | undefined = log_result ? {} : undefined;
     await smvp_batch_affine_gpu(
       shaderManager,
       device,
@@ -766,7 +772,10 @@ const compute_curve_msm = async (
       bucket_sum_z_sb,
       cpu_timer,
       context,
+      ba_debug,
     );
+    // Stash for post-readback dump (after device.queue.submit has run).
+    (globalThis as any).__ba_debug = ba_debug;
   } else {
     const smvp_shader = shaderManager.gen_smvp_shader(
       s_workgroup_size,
@@ -1011,6 +1020,57 @@ const compute_curve_msm = async (
       word_size: curveConfig.wordSize,
       bpr_workgroup_size: b_workgroup_size,
     };
+  }
+
+  // Batch-affine debug dump. The encoder has been submitted by
+  // read_from_gpu so the staging buffers are populated. Map them now,
+  // log a hex dump of each BigInt + the pair counter. Done before
+  // device.destroy() so the buffers are still valid.
+  const ba_debug_global: BatchAffineDebug | undefined = (globalThis as any)
+    .__ba_debug;
+  if (ba_debug_global !== undefined) {
+    (globalThis as any).__ba_debug = undefined;
+    const fmt_bigint = (b: Uint8Array, i: number, words: number): string => {
+      const slice = b.slice(i * words * 4, (i + 1) * words * 4);
+      const limbs: number[] = [];
+      for (let j = 0; j < words; j++) {
+        const lo = slice[j * 4];
+        const b1 = slice[j * 4 + 1];
+        const b2 = slice[j * 4 + 2];
+        const b3 = slice[j * 4 + 3];
+        limbs.push(lo | (b1 << 8) | (b2 << 16) | (b3 << 24));
+      }
+      return limbs.map((l) => l.toString(16).padStart(8, "0")).join(" ");
+    };
+    const map_buf = async (buf: GPUBuffer): Promise<Uint8Array> => {
+      await buf.mapAsync(GPUMapMode.READ, 0, buf.size);
+      const out = new Uint8Array(buf.getMappedRange(0, buf.size).slice(0));
+      buf.unmap();
+      return out;
+    };
+    if (ba_debug_global.runningX_after_init) {
+      const u8 = await map_buf(ba_debug_global.runningX_after_init);
+      console.log(`[ba-debug] running_x[0..3] AFTER INIT (subtask 0):`);
+      for (let i = 0; i < 3; i++)
+        console.log(`  [${i}] ${fmt_bigint(u8, i, num_words)}`);
+    }
+    if (ba_debug_global.pair_counter_after_round0) {
+      const u8 = await map_buf(ba_debug_global.pair_counter_after_round0);
+      const v = u8[0] | (u8[1] << 8) | (u8[2] << 16) | (u8[3] << 24);
+      console.log(`[ba-debug] pair_counter AFTER subtask 0 round 0: ${v}`);
+    }
+    if (ba_debug_global.runningX_after_rounds) {
+      const u8 = await map_buf(ba_debug_global.runningX_after_rounds);
+      console.log(`[ba-debug] running_x[0..3] AFTER ALL ROUNDS (subtask 0):`);
+      for (let i = 0; i < 3; i++)
+        console.log(`  [${i}] ${fmt_bigint(u8, i, num_words)}`);
+    }
+    if (ba_debug_global.bucketX_after_finalize) {
+      const u8 = await map_buf(ba_debug_global.bucketX_after_finalize);
+      console.log(`[ba-debug] bucket_x[0..3] AFTER FINALIZE:`);
+      for (let i = 0; i < 3; i++)
+        console.log(`  [${i}] ${fmt_bigint(u8, i, num_words)}`);
+    }
   }
 
   // Destroy the GPU device object — only when we own it. If the caller

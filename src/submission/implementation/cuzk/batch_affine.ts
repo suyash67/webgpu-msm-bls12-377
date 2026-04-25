@@ -100,6 +100,21 @@ const compile_pipeline_for = async (
   return { pipeline: got.pipeline, layout: got.bindGroupLayout };
 };
 
+// Optional debug dump captured during smvp_batch_affine_gpu. When the
+// caller passes an empty object, the orchestrator schedules
+// copyBufferToBuffer commands into the encoder for selected
+// intermediates and stores the staging buffers here. The caller is
+// responsible for mapping/reading them after the encoder has been
+// submitted (typically alongside the existing readback flow). One
+// staging buffer per stage; sizes are 3 * limb_byte_length for
+// running_x / bucket_x snapshots, 4 bytes for pair_counter.
+export type BatchAffineDebug = {
+  runningX_after_init?: GPUBuffer;        // running_x[0..3] for subtask 0
+  pair_counter_after_round0?: GPUBuffer;  // pair_counter[0] after subtask 0 round 0 schedule
+  runningX_after_rounds?: GPUBuffer;      // running_x[0..3] for subtask 0 after all rounds
+  bucketX_after_finalize?: GPUBuffer;     // bucket_x[0..3]
+};
+
 export const smvp_batch_affine_gpu = async (
   shaderManager: ShaderManager,
   device: GPUDevice,
@@ -116,6 +131,7 @@ export const smvp_batch_affine_gpu = async (
   bucket_sum_z_sb: GPUBuffer,
   cpu_timer: CpuTimer | undefined,
   context: GpuContext | undefined,
+  debug?: BatchAffineDebug,
 ): Promise<void> => {
   const half_num_columns = num_columns / 2;
   const total_buckets = num_subtasks * num_columns;
@@ -375,6 +391,23 @@ export const smvp_batch_affine_gpu = async (
     1,
   );
 
+  // Debug: capture running_x[0..3] after init.
+  const dbgSnapshotSize = 3 * limb_byte_length;
+  if (debug) {
+    const buf = device.createBuffer({
+      size: dbgSnapshotSize,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    commandEncoder.copyBufferToBuffer(
+      running_x_sb,
+      0,
+      buf,
+      0,
+      dbgSnapshotSize,
+    );
+    debug.runningX_after_init = buf;
+  }
+
   // 2. Round loop. MAX_ROUNDS upper-bounds bucket depth; the kernels
   //    short-circuit when pair_counter == 0, so over-iterating is cheap.
   // Bumped to 64 so we can rule out depth-truncation bugs while
@@ -398,6 +431,18 @@ export const smvp_batch_affine_gpu = async (
         1,
       );
 
+      // Debug: capture pair_counter after the very first schedule
+      // (subtask 0, round 0). Tells us if schedule is producing pairs
+      // at all.
+      if (debug && t === 0 && round === 0) {
+        const buf = device.createBuffer({
+          size: 4,
+          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+        });
+        commandEncoder.copyBufferToBuffer(pair_counter_sb, 0, buf, 0, 4);
+        debug.pair_counter_after_round0 = buf;
+      }
+
       // 2b. Batch inverse (single-threaded).
       await execute_pipeline(
         commandEncoder,
@@ -420,6 +465,22 @@ export const smvp_batch_affine_gpu = async (
     }
   }
 
+  // Debug: capture running_x[0..3] after all rounds (subtask 0).
+  if (debug) {
+    const buf = device.createBuffer({
+      size: dbgSnapshotSize,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    commandEncoder.copyBufferToBuffer(
+      running_x_sb,
+      0,
+      buf,
+      0,
+      dbgSnapshotSize,
+    );
+    debug.runningX_after_rounds = buf;
+  }
+
   // 3. Finalize.
   await execute_pipeline(
     commandEncoder,
@@ -429,4 +490,20 @@ export const smvp_batch_affine_gpu = async (
     f_num_y_workgroups,
     f_num_z_workgroups,
   );
+
+  // Debug: capture bucket_x[0..3] after finalize.
+  if (debug) {
+    const buf = device.createBuffer({
+      size: dbgSnapshotSize,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    commandEncoder.copyBufferToBuffer(
+      bucket_sum_x_sb,
+      0,
+      buf,
+      0,
+      dbgSnapshotSize,
+    );
+    debug.bucketX_after_finalize = buf;
+  }
 };
