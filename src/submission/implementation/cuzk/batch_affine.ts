@@ -377,7 +377,9 @@ export const smvp_batch_affine_gpu = async (
 
   // 2. Round loop. MAX_ROUNDS upper-bounds bucket depth; the kernels
   //    short-circuit when pair_counter == 0, so over-iterating is cheap.
-  const MAX_ROUNDS = 16;
+  // Bumped to 64 so we can rule out depth-truncation bugs while
+  // debugging correctness. At our scale the actual max is ≤ 8.
+  const MAX_ROUNDS = 64;
   const sched_x_groups = Math.ceil(num_columns / schedule_workgroup_size);
   const apply_x_groups = Math.ceil(MAX_PAIRS / apply_workgroup_size);
 
