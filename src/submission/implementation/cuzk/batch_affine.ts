@@ -114,6 +114,12 @@ export type BatchAffineDebug = {
   pair_counter_after_round0?: GPUBuffer;  // pair_counter[0] after subtask 0 round 0 schedule
   runningX_after_rounds?: GPUBuffer;      // running_x[0..3] for subtask 0 after all rounds
   runningY_after_rounds?: GPUBuffer;      // running_y[0..3] for subtask 0 after all rounds
+  // Workspace at the indices finalize reads for thread id=1
+  // (workspace_idx = h-1 for j=1, h+1 for j=0). Three entries each:
+  // [h-1, h, h+1]. After all rounds; subtask 0.
+  runningX_at_h?: GPUBuffer;
+  runningY_at_h?: GPUBuffer;
+  bucketActive_at_h?: GPUBuffer;
   bucketX_after_finalize?: GPUBuffer;     // bucket_x[0..3]
   bucketY_after_finalize?: GPUBuffer;     // bucket_y[0..3]
   bucketZ_after_finalize?: GPUBuffer;     // bucket_z[0..3]
@@ -476,6 +482,31 @@ export const smvp_batch_affine_gpu = async (
     const by = mkDbg();
     commandEncoder.copyBufferToBuffer(running_y_sb, 0, by, 0, dbgSnapshotSize);
     debug.runningY_after_rounds = by;
+
+    // Capture running_x/y at indices [h-1, h, h+1] for subtask 0.
+    // These are the workspace slots finalize reads for thread id=1
+    // (j=1: row_idx=h-1, j=0: row_idx=h+1) plus the empty middle.
+    const h_idx = num_columns / 2;
+    const at_h_offset = (h_idx - 1) * limb_byte_length;
+    const at_h_active_offset = (h_idx - 1) * 4;
+    const bxh = mkDbg();
+    commandEncoder.copyBufferToBuffer(
+      running_x_sb, at_h_offset, bxh, 0, dbgSnapshotSize,
+    );
+    debug.runningX_at_h = bxh;
+    const byh = mkDbg();
+    commandEncoder.copyBufferToBuffer(
+      running_y_sb, at_h_offset, byh, 0, dbgSnapshotSize,
+    );
+    debug.runningY_at_h = byh;
+    const bah = device.createBuffer({
+      size: 12,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    commandEncoder.copyBufferToBuffer(
+      bucket_active_sb, at_h_active_offset, bah, 0, 12,
+    );
+    debug.bucketActive_at_h = bah;
   }
 
   // 3. Finalize.

@@ -1082,6 +1082,27 @@ const compute_curve_msm = async (
       ba_debug_global.runningX_after_rounds,
       ba_debug_global.runningY_after_rounds,
     );
+    if (ba_debug_global.runningX_at_h) {
+      const ux = await map_buf(ba_debug_global.runningX_at_h);
+      const uy = ba_debug_global.runningY_at_h
+        ? await map_buf(ba_debug_global.runningY_at_h)
+        : undefined;
+      const ua = ba_debug_global.bucketActive_at_h
+        ? await map_buf(ba_debug_global.bucketActive_at_h)
+        : undefined;
+      console.log(
+        `[ba-debug] running_x/y at [h-1, h, h+1] = workspace slots finalize reads for thread id=1:`,
+      );
+      const labels = ["h-1", "h  ", "h+1"];
+      for (let i = 0; i < 3; i++) {
+        console.log(`  [${labels[i]}] x: ${fmt_bigint(ux, i, num_words)}`);
+        if (uy) console.log(`  [${labels[i]}] y: ${fmt_bigint(uy, i, num_words)}`);
+        if (ua) {
+          const v = ua[i * 4] | (ua[i * 4 + 1] << 8) | (ua[i * 4 + 2] << 16) | (ua[i * 4 + 3] << 24);
+          console.log(`  [${labels[i]}] active: ${v}`);
+        }
+      }
+    }
     await dumpTriple(
       "bucket_x/y/z[0..3] AFTER FINALIZE",
       ba_debug_global.bucketX_after_finalize,
