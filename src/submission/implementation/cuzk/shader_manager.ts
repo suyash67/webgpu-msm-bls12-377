@@ -18,6 +18,8 @@ import smvp_bls12_377_shader from "../wgsl/cuzk/smvp_bls12_377.template.wgsl";
 import smvp_bn254_shader from "../wgsl/cuzk/smvp_bn254.template.wgsl";
 import bpr_bls12_377_shader from "../wgsl/cuzk/bpr_bls12_377.template.wgsl";
 import bpr_bn254_shader from "../wgsl/cuzk/bpr_bn254.template.wgsl";
+import batch_inverse_shader from "../wgsl/cuzk/batch_inverse.template.wgsl";
+import fr_pow_funcs from "../wgsl/field/fr_pow.template.wgsl";
 import {
   compute_misc_params,
   gen_p_limbs,
@@ -338,6 +340,42 @@ export class ShaderManager {
       },
     );
     return shaderCode;
+  }
+
+  // Single-thread sequential Montgomery batch-inverse on the GPU.
+  //
+  // Inputs three storage buffers — `inputs` (read-only), `prefix` and
+  // `outputs` (read-write scratch + result) — and a uniform with N at
+  // params[0]. Computes outputs[i] = inputs[i]^(-1) mod p sharing a
+  // single Fermat inversion across all N elements.
+  //
+  // Dispatched as a single workgroup with workgroup_size = 1. Cost is
+  // 2(N-1) montgomery_products + 1 fr_inv (~500 montgomery_products).
+  // Single-threading is intentional for the first cut; parallelisation
+  // (Hillis-Steele scan with mont_prod, or per-workgroup chunking with
+  // a global merge) is a follow-up if profiling shows this kernel
+  // dominates.
+  public gen_batch_inverse_shader(): string {
+    return mustache.render(
+      batch_inverse_shader,
+      {
+        word_size: this.word_size,
+        num_words: this.num_words,
+        n0: this.n0,
+        p_limbs: this.p_limbs,
+        r_limbs: this.r_limbs,
+        mask: this.mask,
+        two_pow_word_size: this.two_pow_word_size,
+        recompile: this.recompile,
+      },
+      {
+        structs,
+        bigint_funcs,
+        montgomery_product_funcs,
+        field_funcs,
+        fr_pow_funcs,
+      },
+    );
   }
 
   public gen_bpr_shader(workgroup_size: number, capture_debug = false) {
