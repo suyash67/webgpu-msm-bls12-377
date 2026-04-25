@@ -195,6 +195,17 @@ export class ShaderManager {
     num_columns: number,
   ): string {
     const scalar_u32_words = this.curveConfig.scalarByteLength / 4;
+    // The extract_word_from_bytes_le_funcs partial defines TWO functions:
+    // extract_word_from_coord_bytes_le (which we don't call) and
+    // extract_word_from_bytes_le (which we do). Mustache still expands the
+    // unused one, and that one references `{{ num_16_bit_words_per_coord }}`.
+    // We pass it so the array<u32, ...> declaration parses, even though the
+    // resulting function is dead code. Skipping this template var was the
+    // cause of "[Invalid ShaderModule] is invalid due to a previous error"
+    // observed when the cached MSM path tried to compile its shader.
+    const num_16_bit_words_per_coord = Math.ceil(
+      (this.num_words * this.word_size) / 16,
+    );
     return mustache.render(
       decompose_scalars_signed_only_shader,
       {
@@ -206,6 +217,7 @@ export class ShaderManager {
         input_size: this.input_size,
         scalar_u32_words,
         scalar_bitlength: this.curveConfig.scalarBitLength,
+        num_16_bit_words_per_coord,
         recompile: this.recompile,
       },
       {
