@@ -19,6 +19,7 @@ import smvp_bn254_shader from "../wgsl/cuzk/smvp_bn254.template.wgsl";
 import bpr_bls12_377_shader from "../wgsl/cuzk/bpr_bls12_377.template.wgsl";
 import bpr_bn254_shader from "../wgsl/cuzk/bpr_bn254.template.wgsl";
 import batch_inverse_shader from "../wgsl/cuzk/batch_inverse.template.wgsl";
+import batch_affine_apply_shader from "../wgsl/cuzk/batch_affine_apply.template.wgsl";
 import fr_pow_funcs from "../wgsl/field/fr_pow.template.wgsl";
 import {
   compute_misc_params,
@@ -374,6 +375,37 @@ export class ShaderManager {
         montgomery_product_funcs,
         field_funcs,
         fr_pow_funcs,
+      },
+    );
+  }
+
+  // Parallel "apply" kernel for the batch-affine pipeline. Consumes
+  // N point pairs (P_i, Q_i) plus N pre-computed inverse-deltas
+  // (1 / (Q_i.x - P_i.x)) and emits the N affine sums in parallel —
+  // one thread per pair.
+  //
+  // Pairs with degenerate add semantics (P == Q, P == -Q, identity)
+  // must be filtered out by the scheduler upstream; this kernel
+  // assumes every pair has a non-zero, well-defined inverse-delta.
+  public gen_batch_affine_apply_shader(workgroup_size: number): string {
+    return mustache.render(
+      batch_affine_apply_shader,
+      {
+        workgroup_size,
+        word_size: this.word_size,
+        num_words: this.num_words,
+        n0: this.n0,
+        p_limbs: this.p_limbs,
+        r_limbs: this.r_limbs,
+        mask: this.mask,
+        two_pow_word_size: this.two_pow_word_size,
+        recompile: this.recompile,
+      },
+      {
+        structs,
+        bigint_funcs,
+        montgomery_product_funcs,
+        field_funcs,
       },
     );
   }
