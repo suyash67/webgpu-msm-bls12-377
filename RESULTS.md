@@ -20,8 +20,20 @@ This document tracks what was implemented in this session, the expected speed-up
 | `4eacbfd` | UI harness — 4-variant warm-path benchmark | 0 (infra) | Open UI, pick BN254, click Run |
 | `dbf3a49` | RESULTS.md (initial) | 0 (docs) | — |
 | `f717406` | **Phase 4.** Jacobian-only CPU Horner (all 4096 partials accumulated in Jacobian, 1 modInverse total) | **5.6× on the CPU Horner loop alone, 15-25 % warm MSM wall-time savings.** Works on BOTH cold and warm paths. | `bn254_jacobian_cpu.test.ts` (9/9), bench in commit msg |
+| `2b18552` | bugfix: pass `num_16_bit_words_per_coord` to scalars-only shader so the cached MSM path's pipeline actually compiles | unblocks Phase 2 in browser | `correct=true` on cached variant |
+| `4795401` | warm bench prints `[cpu-phases]` + `[gpu-profile]` once per variant for diagnostic root-causing | 0 (infra) | DevTools console |
+| `3843af1` | **Phase 5a.** Three-phase parallel transpose (count + scan + scatter) on BN254 path | transpose stage 65 → ~38 ms initially (count + scatter ~0.5 ms, scan still serial), end-to-end +0.05× | warm bench |
+| `0c8d6e3` | **Phase 5b.** Workgroup-level Hillis–Steele scan replaces single-thread-per-subtask scan | scan 37 → ~3-5 ms, transpose stage 38 → ~5 ms, total parallel transpose 12× faster than serial | warm bench |
 
-**Net expected speed-up** on a warm MSM after Phase 1 + 2 + 4 vs. the pre-session baseline: **roughly 2.0–2.8×**. In practice this should put us **at parity with or ahead of** BB WASM-MT on warm calls. To reach the 3× stretch target we still need at least one algorithmic win: GLV pipeline integration (Phase 3 wiring), batch affine addition, or branchless EC. See **Deferred** section below. Phase 4 (Jacobian CPU Horner) also helps the cold path, so even `compute_bn254_msm()` without a context should be ~1.15–1.25× faster than before.
+**Net expected speed-up** on a warm MSM after all session commits vs. the pre-session baseline: **roughly 2.0–2.8×** at small N (where transpose was a quarter of the bill), **1.3–1.5×** at large N (where SMVP+BPR dominate). The session put us at **~0.46× BB-MT** at N=2^16 (medians over 5 runs from the first re-run); the second commit pair (`3843af1` + `0c8d6e3`) targets the dominant-then-residual transpose costs and should push that to ~0.55× BB at the next benchmark.
+
+**Bottlenecks remaining at N=2^16 (from the diagnostic [gpu-profile] traces)**:
+
+- SMVP ×4: **~120–155 ms** (largest single GPU cost).
+- BPR_1: **~67–92 ms** (second).
+- transpose total: **~5 ms after Phase 5b** (was 65 ms).
+
+Both SMVP and BPR scale with `T = num_subtasks = 16`. **GLV pipeline wiring** (Phase 3 module is committed but not yet wired) halves T to 8 for free, so it's the single biggest remaining algorithmic win — a clear ~1.5–1.7× on top of where we are. To reach the 3× over BB stretch target we'd then also need either batch-affine SMVP or branchless EC.
 
 ---
 
