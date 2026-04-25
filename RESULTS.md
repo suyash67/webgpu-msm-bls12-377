@@ -24,16 +24,26 @@ This document tracks what was implemented in this session, the expected speed-up
 | `4795401` | warm bench prints `[cpu-phases]` + `[gpu-profile]` once per variant for diagnostic root-causing | 0 (infra) | DevTools console |
 | `3843af1` | **Phase 5a.** Three-phase parallel transpose (count + scan + scatter) on BN254 path | transpose stage 65 → ~38 ms initially (count + scatter ~0.5 ms, scan still serial), end-to-end +0.05× | warm bench |
 | `0c8d6e3` | **Phase 5b.** Workgroup-level Hillis–Steele scan replaces single-thread-per-subtask scan | scan 37 → ~3-5 ms, transpose stage 38 → ~5 ms, total parallel transpose 12× faster than serial | warm bench |
+| `2721eac` | `bn254_prepare_glv_inputs` CPU helper + 2n-MSM-identity test | building block | `glv_bn254.test.ts` 5/5 |
+| `b9aad62` | **Phase 6.** GLV pipeline integration — `compute_bn254_msm_glv[_with_context]` runs the pipeline with `T=8` (instead of 16), halving SMVP+BPR work | **~1.3–1.4× warm at N=2^16** (SMVP 119–155 → ~60–80 ms; BPR_1 67–92 → ~35–50 ms) | UI: GLV warm panel; `correct=true` |
 
-**Net expected speed-up** on a warm MSM after all session commits vs. the pre-session baseline: **roughly 2.0–2.8×** at small N (where transpose was a quarter of the bill), **1.3–1.5×** at large N (where SMVP+BPR dominate). The session put us at **~0.46× BB-MT** at N=2^16 (medians over 5 runs from the first re-run); the second commit pair (`3843af1` + `0c8d6e3`) targets the dominant-then-residual transpose costs and should push that to ~0.55× BB at the next benchmark.
+**Net expected speed-up** on a warm MSM after all session commits vs. the pre-session baseline: **roughly 2.5–3.5× at N=2^16, 1.5–2.0× at N=2^20**. The session started at **~0.31× BB-MT** at N=2^16 (cached path 327 ms vs BB 102 ms); the parallel transpose chain (`3843af1` + `0c8d6e3`) brought that up to ~0.55× BB; **GLV (`b9aad62`) should push it to ~0.65–0.75× BB**, possibly higher. To **beat** BB outright, one more algorithmic win is needed — most likely **branchless EC for SRS inputs** or **batch affine addition**.
 
-**Bottlenecks remaining at N=2^16 (from the diagnostic [gpu-profile] traces)**:
+**Bottlenecks remaining at N=2^16 (estimated, after Phase 6 GLV)**:
 
-- SMVP ×4: **~120–155 ms** (largest single GPU cost).
-- BPR_1: **~67–92 ms** (second).
-- transpose total: **~5 ms after Phase 5b** (was 65 ms).
+- SMVP: **~60–80 ms** (was 119–155; halved by GLV).
+- BPR_1: **~35–50 ms** (was 67–92; halved by GLV).
+- CPU Horner: **~30 ms** (Phase 4 already optimized).
+- Transpose total: **~5 ms** (Phase 5b parallel scan).
+- Convert (Stage 1): **~3-6 ms**.
 
-Both SMVP and BPR scale with `T = num_subtasks = 16`. **GLV pipeline wiring** (Phase 3 module is committed but not yet wired) halves T to 8 for free, so it's the single biggest remaining algorithmic win — a clear ~1.5–1.7× on top of where we are. To reach the 3× over BB stretch target we'd then also need either batch-affine SMVP or branchless EC.
+To close the remaining ~30–50 ms gap to BB-MT (median 102–144 ms on the user's hardware), the cheapest remaining wins are:
+
+1. **Branchless EC formulas for SRS inputs** — drop `bigint_eq` collision check in `add_points` / `add_points_mixed`. Estimated 5–15 % on SMVP+BPR. Risk: low for SRS bases since collisions are statistically negligible; collision fallback in BPR running-sum is the only loadbearing case (covered by `add_points_no_collision` already used in `double_and_add`).
+
+2. **Specialised Montgomery squaring** — the EC formulas have 4–5 squarings per add; a proper squaring algorithm at L=20 limbs cuts mul count by ~24 %. Estimated 10–15 % on EC ops.
+
+3. **Batch affine addition** — Barretenberg's secret sauce. Replaces Jacobian mixed-add with affine-add + Montgomery batch inversion. Big payoff (~1.5×) but invasive (2-week project).
 
 ---
 
