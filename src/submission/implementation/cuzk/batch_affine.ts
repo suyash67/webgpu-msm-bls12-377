@@ -89,6 +89,7 @@ const compile_pipeline_for = async (
       layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
       compute: { module: m, entryPoint: "main" },
     });
+    console.log(`[batch-affine] compiled pipeline: ${cacheKey}`);
     return { pipeline, bindGroupLayout: layout };
   };
 
