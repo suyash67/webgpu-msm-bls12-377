@@ -1048,29 +1048,46 @@ const compute_curve_msm = async (
       buf.unmap();
       return out;
     };
-    if (ba_debug_global.runningX_after_init) {
-      const u8 = await map_buf(ba_debug_global.runningX_after_init);
-      console.log(`[ba-debug] running_x[0..3] AFTER INIT (subtask 0):`);
-      for (let i = 0; i < 3; i++)
-        console.log(`  [${i}] ${fmt_bigint(u8, i, num_words)}`);
-    }
+    const dumpTriple = async (
+      label: string,
+      bx?: GPUBuffer,
+      by?: GPUBuffer,
+      bz?: GPUBuffer,
+    ) => {
+      if (!bx) return;
+      const ux = await map_buf(bx);
+      const uy = by ? await map_buf(by) : undefined;
+      const uz = bz ? await map_buf(bz) : undefined;
+      console.log(`[ba-debug] ${label}:`);
+      for (let i = 0; i < 3; i++) {
+        console.log(`  [${i}] x: ${fmt_bigint(ux, i, num_words)}`);
+        if (uy)
+          console.log(`  [${i}] y: ${fmt_bigint(uy, i, num_words)}`);
+        if (uz)
+          console.log(`  [${i}] z: ${fmt_bigint(uz, i, num_words)}`);
+      }
+    };
+    await dumpTriple(
+      "running_x/y[0..3] AFTER INIT (subtask 0)",
+      ba_debug_global.runningX_after_init,
+      ba_debug_global.runningY_after_init,
+    );
     if (ba_debug_global.pair_counter_after_round0) {
       const u8 = await map_buf(ba_debug_global.pair_counter_after_round0);
       const v = u8[0] | (u8[1] << 8) | (u8[2] << 16) | (u8[3] << 24);
       console.log(`[ba-debug] pair_counter AFTER subtask 0 round 0: ${v}`);
     }
-    if (ba_debug_global.runningX_after_rounds) {
-      const u8 = await map_buf(ba_debug_global.runningX_after_rounds);
-      console.log(`[ba-debug] running_x[0..3] AFTER ALL ROUNDS (subtask 0):`);
-      for (let i = 0; i < 3; i++)
-        console.log(`  [${i}] ${fmt_bigint(u8, i, num_words)}`);
-    }
-    if (ba_debug_global.bucketX_after_finalize) {
-      const u8 = await map_buf(ba_debug_global.bucketX_after_finalize);
-      console.log(`[ba-debug] bucket_x[0..3] AFTER FINALIZE:`);
-      for (let i = 0; i < 3; i++)
-        console.log(`  [${i}] ${fmt_bigint(u8, i, num_words)}`);
-    }
+    await dumpTriple(
+      "running_x/y[0..3] AFTER ALL ROUNDS (subtask 0)",
+      ba_debug_global.runningX_after_rounds,
+      ba_debug_global.runningY_after_rounds,
+    );
+    await dumpTriple(
+      "bucket_x/y/z[0..3] AFTER FINALIZE",
+      ba_debug_global.bucketX_after_finalize,
+      ba_debug_global.bucketY_after_finalize,
+      ba_debug_global.bucketZ_after_finalize,
+    );
   }
 
   // Destroy the GPU device object — only when we own it. If the caller

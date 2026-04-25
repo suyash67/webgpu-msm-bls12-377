@@ -110,9 +110,13 @@ const compile_pipeline_for = async (
 // running_x / bucket_x snapshots, 4 bytes for pair_counter.
 export type BatchAffineDebug = {
   runningX_after_init?: GPUBuffer;        // running_x[0..3] for subtask 0
+  runningY_after_init?: GPUBuffer;        // running_y[0..3] for subtask 0
   pair_counter_after_round0?: GPUBuffer;  // pair_counter[0] after subtask 0 round 0 schedule
   runningX_after_rounds?: GPUBuffer;      // running_x[0..3] for subtask 0 after all rounds
+  runningY_after_rounds?: GPUBuffer;      // running_y[0..3] for subtask 0 after all rounds
   bucketX_after_finalize?: GPUBuffer;     // bucket_x[0..3]
+  bucketY_after_finalize?: GPUBuffer;     // bucket_y[0..3]
+  bucketZ_after_finalize?: GPUBuffer;     // bucket_z[0..3]
 };
 
 export const smvp_batch_affine_gpu = async (
@@ -391,21 +395,20 @@ export const smvp_batch_affine_gpu = async (
     1,
   );
 
-  // Debug: capture running_x[0..3] after init.
+  // Debug: capture running_x/y[0..3] after init.
   const dbgSnapshotSize = 3 * limb_byte_length;
-  if (debug) {
-    const buf = device.createBuffer({
+  const mkDbg = (): GPUBuffer =>
+    device.createBuffer({
       size: dbgSnapshotSize,
       usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
     });
-    commandEncoder.copyBufferToBuffer(
-      running_x_sb,
-      0,
-      buf,
-      0,
-      dbgSnapshotSize,
-    );
-    debug.runningX_after_init = buf;
+  if (debug) {
+    const bx = mkDbg();
+    commandEncoder.copyBufferToBuffer(running_x_sb, 0, bx, 0, dbgSnapshotSize);
+    debug.runningX_after_init = bx;
+    const by = mkDbg();
+    commandEncoder.copyBufferToBuffer(running_y_sb, 0, by, 0, dbgSnapshotSize);
+    debug.runningY_after_init = by;
   }
 
   // 2. Round loop. MAX_ROUNDS upper-bounds bucket depth; the kernels
@@ -465,20 +468,14 @@ export const smvp_batch_affine_gpu = async (
     }
   }
 
-  // Debug: capture running_x[0..3] after all rounds (subtask 0).
+  // Debug: capture running_x/y[0..3] after all rounds (subtask 0).
   if (debug) {
-    const buf = device.createBuffer({
-      size: dbgSnapshotSize,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-    });
-    commandEncoder.copyBufferToBuffer(
-      running_x_sb,
-      0,
-      buf,
-      0,
-      dbgSnapshotSize,
-    );
-    debug.runningX_after_rounds = buf;
+    const bx = mkDbg();
+    commandEncoder.copyBufferToBuffer(running_x_sb, 0, bx, 0, dbgSnapshotSize);
+    debug.runningX_after_rounds = bx;
+    const by = mkDbg();
+    commandEncoder.copyBufferToBuffer(running_y_sb, 0, by, 0, dbgSnapshotSize);
+    debug.runningY_after_rounds = by;
   }
 
   // 3. Finalize.
@@ -491,19 +488,22 @@ export const smvp_batch_affine_gpu = async (
     f_num_z_workgroups,
   );
 
-  // Debug: capture bucket_x[0..3] after finalize.
+  // Debug: capture bucket_x/y/z[0..3] after finalize.
   if (debug) {
-    const buf = device.createBuffer({
-      size: dbgSnapshotSize,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-    });
+    const bx = mkDbg();
     commandEncoder.copyBufferToBuffer(
-      bucket_sum_x_sb,
-      0,
-      buf,
-      0,
-      dbgSnapshotSize,
+      bucket_sum_x_sb, 0, bx, 0, dbgSnapshotSize,
     );
-    debug.bucketX_after_finalize = buf;
+    debug.bucketX_after_finalize = bx;
+    const by = mkDbg();
+    commandEncoder.copyBufferToBuffer(
+      bucket_sum_y_sb, 0, by, 0, dbgSnapshotSize,
+    );
+    debug.bucketY_after_finalize = by;
+    const bz = mkDbg();
+    commandEncoder.copyBufferToBuffer(
+      bucket_sum_z_sb, 0, bz, 0, dbgSnapshotSize,
+    );
+    debug.bucketZ_after_finalize = bz;
   }
 };
