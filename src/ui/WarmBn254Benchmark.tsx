@@ -24,6 +24,7 @@ import {
   precompute_bn254_bases,
   compute_bn254_msm,
   compute_bn254_msm_cached,
+  compute_bn254_msm_batch_affine,
   compute_bn254_msm_glv,
   compute_bn254_msm_glv_with_context,
 } from "../submission/submission";
@@ -200,6 +201,60 @@ export const WarmBn254Benchmark: React.FC<Props> = ({
       append(`  vs BB:   ${(bbMedian / cachedMedian).toFixed(2)}×`);
       if (cachedLastResult !== null)
         postResult(cachedLastResult, cachedMedian, "warm+cached");
+
+      // Batch-affine SMVP variant. Same cached-bases setup, but the
+      // SMVP inner loop is replaced with the batch-inverse pipeline
+      // (init → [schedule, batch_inverse, apply_scatter] × MAX_ROUNDS
+      // → finalize). Output bucket layout is bit-identical, so a
+      // correct=true here means the algorithm matches the trusted
+      // Jacobian path end-to-end.
+      try {
+        // Diagnostic + warmup
+        await compute_bn254_msm_batch_affine(
+          ctx,
+          cachedBases,
+          bufferScalars,
+          false,
+        );
+        console.log(
+          "=== diagnostic warm+cached compute_bn254_msm_batch_affine (log_result=true) ===",
+        );
+        await compute_bn254_msm_batch_affine(
+          ctx,
+          cachedBases,
+          bufferScalars,
+          true,
+        );
+
+        const baTimings: number[] = [];
+        let baLastResult: { x: bigint; y: bigint } | null = null;
+        for (let i = 0; i < numRuns; i++) {
+          const t0 = performance.now();
+          baLastResult = await compute_bn254_msm_batch_affine(
+            ctx,
+            cachedBases,
+            bufferScalars,
+            false,
+          );
+          const t1 = performance.now();
+          baTimings.push(t1 - t0);
+        }
+        const baMedian = median(baTimings);
+        const baCorrect = deepEqual(baLastResult, expectedResult);
+        append(
+          `warm + cached + batch-affine: median=${baMedian.toFixed(1)} ms correct=${baCorrect}`,
+        );
+        append(
+          `  vs cached: ${(cachedMedian / baMedian).toFixed(2)}× (Phase 8: batch-affine SMVP)`,
+        );
+        append(`  vs BB:    ${(bbMedian / baMedian).toFixed(2)}×`);
+        if (baLastResult !== null)
+          postResult(baLastResult, baMedian, "batch-affine");
+      } catch (e) {
+        append(`batch-affine path FAILED: ${e}`);
+        console.error(e);
+      }
+
       cachedBases.destroy();
     }
 

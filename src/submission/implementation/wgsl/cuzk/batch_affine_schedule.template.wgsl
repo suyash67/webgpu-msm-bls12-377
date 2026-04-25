@@ -3,30 +3,32 @@
 {{> montgomery_product_funcs }}
 {{> field_funcs }}
 
-// Per-round scheduler for the batch-affine bucket-sum pipeline.
+// Per-round scheduler for the batch-affine SMVP pipeline.
 //
-// One thread per bucket. If the bucket still has unprocessed points
-// (cursor < row_end), the thread:
-//   1. Pulls the next point Q from val_idx → new_point_x/y.
-//   2. Reads the running sum P from running_x/y.
+// Dispatched ONCE PER SUBTASK PER ROUND, covering num_columns buckets
+// of the current subtask. One thread per bucket. If the bucket has
+// unprocessed points, the thread:
+//   1. Reads the current running sum P = running_x/y[bucket_global].
+//   2. Reads the next point Q = new_point_x[val_idx[vi_offset + cursor]].
+//      (Only Q.x is needed here for the delta computation; Q.y is
+//      re-fetched by apply_scatter using the same indirection.)
 //   3. Computes delta = Q.x - P.x.
-//   4. Atomically reserves a slot in the pair pool, writes the pair
-//      (P, Q, delta, target_bucket) and increments the bucket cursor.
+//   4. Atomically reserves a slot in the pair pool, writes
+//      (bucket_global, q_cursor) into pair_target_meta, writes delta
+//      into pair_delta, increments bucket_cursor.
 //
-// Output of this kernel is consumed by:
-//   - batch_inverse.template.wgsl on `delta` -> `inv_delta`
-//   - batch_affine_apply_scatter on (P, Q, inv_delta, target_bucket)
-//     -> running_x/y[target_bucket]
+// Indirect-lookup design: pair_target_meta carries (bucket_global,
+// q_cursor) so apply_scatter can re-fetch P, Q, and write the result
+// without storing the actual point coordinates in the pair pool. This
+// keeps the kernel within WebGPU's 8-storage-buffer-per-stage baseline
+// (8 storage + 1 uniform here).
 //
 // Skipping rules:
-//   - Empty bucket (row_begin == row_end) is handled by the init
-//     kernel (sets cursor = row_end, bucket has no contribution).
-//   - Bucket with 0 unprocessed points (cursor >= row_end): no work.
-//   - delta == 0 (P.x == Q.x affinely): COLLISION — this kernel
-//     SKIPS the pair and does not advance the cursor. Callers must
-//     handle collisions out-of-band (currently: assume no collisions
-//     for SRS-backed bases, where the probability is negligible). A
-//     follow-up commit will add a collision-fallback kernel.
+//   - cursor >= row_end : bucket has no more points, skip.
+//   - delta == 0 (P.x == Q.x affinely) : COLLISION. Currently skipped
+//     silently, leaving the bucket "stuck" until a follow-up fallback
+//     kernel handles it. For SRS-backed bases collision probability is
+//     ~2^-256, so first-cut treats this as unreachable.
 
 @group(0) @binding(0)
 var<storage, read> row_ptr: array<u32>;
@@ -35,91 +37,82 @@ var<storage, read> val_idx: array<u32>;
 @group(0) @binding(2)
 var<storage, read> new_point_x: array<BigInt>;
 @group(0) @binding(3)
-var<storage, read> new_point_y: array<BigInt>;
+var<storage, read> running_x: array<BigInt>;
 
 @group(0) @binding(4)
-var<storage, read> running_x: array<BigInt>;
-@group(0) @binding(5)
-var<storage, read> running_y: array<BigInt>;
-@group(0) @binding(6)
 var<storage, read_write> bucket_cursor: array<u32>;
-
-@group(0) @binding(7)
-var<storage, read_write> pair_p_x: array<BigInt>;
-@group(0) @binding(8)
-var<storage, read_write> pair_p_y: array<BigInt>;
-@group(0) @binding(9)
-var<storage, read_write> pair_q_x: array<BigInt>;
-@group(0) @binding(10)
-var<storage, read_write> pair_q_y: array<BigInt>;
-@group(0) @binding(11)
+@group(0) @binding(5)
 var<storage, read_write> pair_delta: array<BigInt>;
-@group(0) @binding(12)
-var<storage, read_write> pair_target: array<u32>;
-
-@group(0) @binding(13)
+// pair_target_meta[i] = vec2<u32>(bucket_global, q_cursor)
+//   bucket_global  identifies the destination of the pair sum.
+//   q_cursor       is the value of bucket_cursor[bucket_global] BEFORE
+//                  this kernel incremented it — i.e. the val_idx slot
+//                  apply_scatter must read to recover Q.
+@group(0) @binding(6)
+var<storage, read_write> pair_target_meta: array<vec2<u32>>;
+@group(0) @binding(7)
 var<storage, read_write> pair_counter: array<atomic<u32>>;
 
-@group(0) @binding(14)
-var<uniform> params: vec4<u32>; // params[0] = num_buckets
+// params[0] = num_columns      (per-subtask iteration limit)
+// params[1] = subtask_idx      (which subtask we're processing)
+// params[2] = num_columns      (for offset arithmetic)
+// params[3] = input_size       (for vi_offset arithmetic)
+@group(0) @binding(8)
+var<uniform> params: vec4<u32>;
 
 @compute
 @workgroup_size({{ workgroup_size }})
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let bucket = global_id.x;
+    let bucket_local = global_id.x;
     let num_buckets = params[0];
-    if (bucket >= num_buckets) {
+    if (bucket_local >= num_buckets) {
         return;
     }
 
-    let cursor = bucket_cursor[bucket];
-    let row_end = row_ptr[bucket + 1u];
+    let subtask_idx = params[1];
+    let num_columns = params[2];
+    let input_size = params[3];
+
+    let bucket_global = subtask_idx * num_columns + bucket_local;
+    let rp_offset = subtask_idx * (num_columns + 1u);
+    let vi_offset = subtask_idx * input_size;
+
+    let cursor = bucket_cursor[bucket_global];
+    let row_end = row_ptr[rp_offset + bucket_local + 1u];
     if (cursor >= row_end) {
         return;
     }
 
-    // Pull next point Q from val_idx into the SRS arrays.
-    let pt_idx = val_idx[cursor];
+    // Look up Q's index in new_point_x.
+    let pt_idx = val_idx[vi_offset + cursor];
     var q_x: BigInt = new_point_x[pt_idx];
-    var q_y: BigInt = new_point_y[pt_idx];
+    var p_x: BigInt = running_x[bucket_global];
 
-    // Running sum P (current affine accumulator for this bucket).
-    var p_x: BigInt = running_x[bucket];
-    var p_y: BigInt = running_y[bucket];
-
-    // delta = Q.x - P.x. fr_sub already short-circuits Q.x == P.x to
-    // canonical zero — that's how we detect collisions.
+    // delta = Q.x - P.x. fr_sub returns canonical zero if Q.x == P.x.
     var delta: BigInt = fr_sub(&q_x, &p_x);
 
-    // Collision check: if any limb is non-zero the delta is non-zero.
-    var collision: bool = true;
+    // Collision check.
+    var nonzero: bool = false;
     for (var i = 0u; i < NUM_WORDS; i = i + 1u) {
         if (delta.limbs[i] != 0u) {
-            collision = false;
+            nonzero = true;
             break;
         }
     }
-    if (collision) {
-        // CALLER CONTRACT VIOLATION: delta == 0 means same x.
-        // For first-cut SRS-backed inputs this is statistically
-        // impossible, but the kernel must not propagate an undefined
-        // (zero) inverse downstream. Skip silently — the bucket will
-        // appear "stuck" and a follow-up collision-fallback kernel
-        // is required to make progress. Documented in module header.
+    if (!nonzero) {
+        // Collision (delta == 0). Skip silently — caller assumes SRS
+        // inputs where this is statistically impossible. Bucket is
+        // left "stuck" (cursor not advanced) for a future fallback
+        // kernel to handle.
         return;
     }
 
     // Reserve a pair slot atomically.
     let slot = atomicAdd(&pair_counter[0], 1u);
 
-    pair_p_x[slot] = p_x;
-    pair_p_y[slot] = p_y;
-    pair_q_x[slot] = q_x;
-    pair_q_y[slot] = q_y;
     pair_delta[slot] = delta;
-    pair_target[slot] = bucket;
-
-    bucket_cursor[bucket] = cursor + 1u;
+    pair_target_meta[slot] = vec2<u32>(bucket_global, cursor);
+    bucket_cursor[bucket_global] = cursor + 1u;
 
     {{{ recompile }}}
 }

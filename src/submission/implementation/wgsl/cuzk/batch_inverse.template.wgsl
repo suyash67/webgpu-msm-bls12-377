@@ -10,27 +10,18 @@
 // inverses sharing ONE field inversion. Cost:
 //   - 2(N-1) montgomery_products for prefix products + suffix walk
 //   - 1 fr_inv (~500 montgomery_products of overhead)
-//   - vs naive N * fr_inv ≈ 500N
-// Break-even at N >= 2, comfortable amortisation at N >= 100.
-//
-// Algorithm (sequential, single thread):
-//   Step 1:  prefix[i] = a[0] * a[1] * ... * a[i]  for i = 0..N-1
-//   Step 2:  inv_acc = 1 / prefix[N-1]
-//   Step 3:  for i = N-1 downto 1:
-//                 out[i] = inv_acc * prefix[i-1]   // = 1/a[i]
-//                 inv_acc = inv_acc * a[i]         // peel off a[i]
-//            out[0] = inv_acc                      // = 1/a[0]
 //
 // THIS KERNEL IS SINGLE-THREADED (workgroup_size = 1, single dispatch).
-// That's intentional for the first cut: the batch-inverse work is
-// inherently sequential under this formulation, and parallelising it
-// (Hillis-Steele scan with mont_prod, or per-workgroup chunking with a
-// global merge) is a non-trivial follow-up. For correctness validation
-// the single-thread version is sufficient. Performance optimisation is
-// step 5+ — see RESULTS.md.
+// The work is inherently sequential under this formulation; parallelising
+// it (Hillis-Steele scan with mont_prod, or per-workgroup chunking with a
+// global merge) is a non-trivial follow-up if profiling shows this kernel
+// dominates.
 //
-// Inputs / outputs are not allowed to alias: callers must use distinct
-// buffers for `inputs`, `prefix`, and `outputs`.
+// N is read from `count_buf[0]` rather than a uniform so the calling
+// orchestrator (smvp_batch_affine_gpu) can chain this kernel directly
+// after the schedule kernel — no CPU round-trip to read pair_counter
+// between rounds. When N == 0 (no work this round), the kernel exits
+// immediately at top.
 
 @group(0) @binding(0)
 var<storage, read> inputs: array<BigInt>;
@@ -41,8 +32,9 @@ var<storage, read_write> prefix: array<BigInt>;
 @group(0) @binding(2)
 var<storage, read_write> outputs: array<BigInt>;
 
+// count_buf[0] = N (read from the upstream pair_counter).
 @group(0) @binding(3)
-var<uniform> params: vec4<u32>; // params[0] = N
+var<storage, read> count_buf: array<u32>;
 
 @compute
 @workgroup_size(1)
@@ -51,7 +43,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
 
-    let n = params[0];
+    let n = count_buf[0];
     if (n == 0u) {
         return;
     }

@@ -42,6 +42,7 @@ import {
   precompute_bn254_bases,
 } from "./implementation/cuzk/cached_bases";
 import { bn254_prepare_glv_inputs } from "./implementation/cuzk/glv_bn254";
+import { smvp_batch_affine_gpu } from "./implementation/cuzk/batch_affine";
 import {
   u8s_to_bigints,
   u8s_to_numbers,
@@ -186,6 +187,39 @@ export const compute_bn254_msm_cached = async (
     undefined,
     context,
     cachedBases,
+  );
+
+/**
+ * BN254 MSM with batch-affine SMVP. Same I/O contract and warm-path
+ * behaviour as `compute_bn254_msm_cached`, but the SMVP step replaces
+ * the per-bucket Jacobian mixed-add accumulation with Montgomery's
+ * batch-inverse trick — every round of bucket reduction performs N
+ * affine adds sharing one field inversion.
+ *
+ * Output is bit-identical to the cached path, so a `correct=true`
+ * check against the same fixture validates the algorithm end-to-end.
+ *
+ * Caller contract: SRS-backed bases. The schedule kernel skips
+ * collisions (delta == 0) silently; for SRS bases that's
+ * statistically unreachable.
+ */
+export const compute_bn254_msm_batch_affine = async (
+  context: GpuContext,
+  cachedBases: CachedBases,
+  scalars: Buffer,
+  log_result = true,
+): Promise<{ x: bigint; y: bigint }> =>
+  compute_curve_msm(
+    Buffer.alloc(0),
+    scalars,
+    BN254_CURVE_CONFIG,
+    log_result,
+    false,
+    undefined,
+    context,
+    cachedBases,
+    undefined,
+    true, // use_batch_affine_smvp
   );
 
 /**
@@ -426,6 +460,12 @@ const compute_curve_msm = async (
     scalar_byte_length: number;
     num_subtasks: number;
   },
+  // Opt-in flag: when true, replaces the per-bucket Jacobian
+  // mixed-add SMVP loop with the batch-affine pipeline (init →
+  // [schedule → batch_inverse → apply_scatter] × MAX_ROUNDS → finalize).
+  // Output bucket_x/y/z layout is bit-identical, so BPR is unaffected.
+  // Currently BN254 only.
+  use_batch_affine_smvp = false,
 ): Promise<{ x: bigint; y: bigint }> => {
   const curveParams = compute_misc_params(
     curveConfig.baseFieldModulus,
@@ -699,29 +739,24 @@ const compute_curve_msm = async (
   const num_subtask_chunk_size = 4;
 
   cpu_timer.mark("smvp_host_begin");
-  const smvp_shader = shaderManager.gen_smvp_shader(
-    s_workgroup_size,
-    num_columns,
-  );
 
-  // SMVP and multiplication by the bucket index
-  for (
-    let offset = 0;
-    offset < num_subtasks;
-    offset += num_subtask_chunk_size
-  ) {
-    await smvp_gpu(
-      smvp_shader,
-      s_num_x_workgroups / (num_subtasks / num_subtask_chunk_size),
-      s_num_y_workgroups,
-      s_num_z_workgroups,
-      offset,
+  if (use_batch_affine_smvp) {
+    // Batch-affine SMVP path. Output bucket_x/y/z layout is
+    // bit-identical to the legacy SMVP, so the downstream BPR is
+    // unaffected. See src/submission/implementation/cuzk/batch_affine.ts
+    // for the dispatch sequence.
+    if (curveConfig.id !== "bn254") {
+      throw new Error(
+        "use_batch_affine_smvp is currently BN254-only.",
+      );
+    }
+    await smvp_batch_affine_gpu(
+      shaderManager,
       device,
       commandEncoder,
       num_subtasks,
       num_columns,
       input_size,
-      chunk_size,
       all_csc_col_ptr_sb,
       point_x_sb,
       point_y_sb,
@@ -729,13 +764,48 @@ const compute_curve_msm = async (
       bucket_sum_x_sb,
       bucket_sum_y_sb,
       bucket_sum_z_sb,
-      false,
-      profiler.stage(`smvp[offset=${offset}]`),
       cpu_timer,
       context,
-      curveConfig.id,
-      s_workgroup_size,
     );
+  } else {
+    const smvp_shader = shaderManager.gen_smvp_shader(
+      s_workgroup_size,
+      num_columns,
+    );
+
+    // SMVP and multiplication by the bucket index
+    for (
+      let offset = 0;
+      offset < num_subtasks;
+      offset += num_subtask_chunk_size
+    ) {
+      await smvp_gpu(
+        smvp_shader,
+        s_num_x_workgroups / (num_subtasks / num_subtask_chunk_size),
+        s_num_y_workgroups,
+        s_num_z_workgroups,
+        offset,
+        device,
+        commandEncoder,
+        num_subtasks,
+        num_columns,
+        input_size,
+        chunk_size,
+        all_csc_col_ptr_sb,
+        point_x_sb,
+        point_y_sb,
+        all_csc_val_idxs_sb,
+        bucket_sum_x_sb,
+        bucket_sum_y_sb,
+        bucket_sum_z_sb,
+        false,
+        profiler.stage(`smvp[offset=${offset}]`),
+        cpu_timer,
+        context,
+        curveConfig.id,
+        s_workgroup_size,
+      );
+    }
   }
   cpu_timer.phaseFrom("smvp_host_total", "smvp_host_begin");
 
