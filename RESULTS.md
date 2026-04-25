@@ -27,24 +27,28 @@ This document tracks what was implemented in this session, the expected speed-up
 | `2721eac` | `bn254_prepare_glv_inputs` CPU helper + 2n-MSM-identity test | building block | `glv_bn254.test.ts` 5/5 |
 | `b9aad62` | **Phase 6.** GLV pipeline integration — `compute_bn254_msm_glv[_with_context]` runs the pipeline with `T=8` (instead of 16), halving SMVP+BPR work | **~1.3–1.4× warm at N=2^16** (SMVP 119–155 → ~60–80 ms; BPR_1 67–92 → ~35–50 ms) | UI: GLV warm panel; `correct=true` |
 | `e9c44f3` | bugfix: derive `num_subtasks` from `chunk_size` (was hard-coded 8 in the GLV override) so smaller GLV inputs auto-adjust to chunk_size=4 → T=32 | safety/correctness | tests green |
+| `a9be154` | **Phase 7.** Branchless `add_points_mixed_no_collision` in SMVP + `add_points_no_collision` in BPR_1. Drops `bigint_eq` collision check; safe for SRS-backed inputs (linear independence ⇒ collision is a discrete-log accident). | **~15-20 ms** at N=2^16 (5-7% of warm wall) | UI: `correct=true` on cached + warm |
+| `7db6176` | Parallel `mapAsync` in `read_from_gpu` — 3 staging buffers mapped concurrently via `Promise.all` instead of three sequential `await`s. | **~5-30 ms** (target: the unaccounted 68 ms readback overhead) | UI: `readback_total` should drop in [cpu-phases] |
 
 **Net expected speed-up** on a warm MSM after all session commits vs. the pre-session baseline: **roughly 2.5–3.5× at N=2^16, 1.5–2.0× at N=2^20**. The session started at **~0.31× BB-MT** at N=2^16 (cached path 327 ms vs BB 102 ms); the parallel transpose chain (`3843af1` + `0c8d6e3`) brought that up to ~0.55× BB; **GLV (`b9aad62`) should push it to ~0.65–0.75× BB**, possibly higher. To **beat** BB outright, one more algorithmic win is needed — most likely **branchless EC for SRS inputs** or **batch affine addition**.
 
-**Bottlenecks remaining at N=2^16 (estimated, after Phase 6 GLV)**:
+**Bottlenecks at N=2^16 — measured via cached-SRS [gpu-profile] log** (the user shared this trace):
 
-- SMVP: **~60–80 ms** (was 119–155; halved by GLV).
-- BPR_1: **~35–50 ms** (was 67–92; halved by GLV).
-- CPU Horner: **~30 ms** (Phase 4 already optimized).
-- Transpose total: **~5 ms** (Phase 5b parallel scan).
-- Convert (Stage 1): **~3-6 ms**.
+- **SMVP**: 147.91 ms (43 % of wall). After Phase 7 branchless: ~135 ms.
+- **BPR_1**: 84.54 ms (25 %). After Phase 7: ~76 ms.
+- **`mapAsync` overhead** (readback_total − GPU compute): ~68 ms (20 %). After commit `7db6176`: hopefully ~40-50 ms.
+- **CPU Horner**: 33.99 ms (10 %). Phase 4 already converted to Jacobian; further drop requires moving aggregation to GPU.
+- Transpose, convert: <1 ms each (Phase 2 + 5 already optimised).
 
-To close the remaining ~30–50 ms gap to BB-MT (median 102–144 ms on the user's hardware), the cheapest remaining wins are:
+GLV (Phase 6) was structurally correct but slower in practice at this N because (a) my CPU input-prep does 32-byte LE reads byte-by-byte via JS bigints (~100 ms regression) and (b) GLV halves BPR but does NOT actually halve SMVP — total SMVP work is `n × T` and GLV gives `2n × T_glv = n × T`, same total. Net: GLV at N=2^16 is at best break-even after the CPU prep is sped up. It's recommended to **revert Phase 6** (`git revert b9aad62 e9c44f3`) until the SMVP-constant-time issue is rethought (e.g. via batch affine, where halving T does halve the dominant cost).
 
-1. **Branchless EC formulas for SRS inputs** — drop `bigint_eq` collision check in `add_points` / `add_points_mixed`. Estimated 5–15 % on SMVP+BPR. Risk: low for SRS bases since collisions are statistically negligible; collision fallback in BPR running-sum is the only loadbearing case (covered by `add_points_no_collision` already used in `double_and_add`).
+To close the remaining gap to BB-MT (median 102–144 ms at N=2^16), the cheapest remaining wins:
 
-2. **Specialised Montgomery squaring** — the EC formulas have 4–5 squarings per add; a proper squaring algorithm at L=20 limbs cuts mul count by ~24 %. Estimated 10–15 % on EC ops.
-
-3. **Batch affine addition** — Barretenberg's secret sauce. Replaces Jacobian mixed-add with affine-add + Montgomery batch inversion. Big payoff (~1.5×) but invasive (2-week project).
+1. ✅ **DONE — Phase 7**: branchless EC in SMVP + BPR (`a9be154`).
+2. ✅ **DONE**: parallel `mapAsync` (`7db6176`).
+3. **GPU-side final aggregation** — move the 4096-point Jacobian Horner reduce to the GPU. Drops CPU Horner (34 ms) AND shrinks readback from 960 KB to 32 B (kills most of the 68 ms readback overhead). Combined: **40–60 ms saving**. ~2 hr of work; main risk is Dawn/Metal `Point` return-slot quirks (sidestep with the same field-assignment pattern already used in BPR stage_2).
+4. **Specialised Montgomery squaring** — `mont_pro(x, x)` does $L^2$ u32 muls; a proper squaring is $L(L+1)/2$, ~48 % fewer muls per squaring. EC formulas have 4–5 squarings per add. Net ~18 % on SMVP+BPR. **30–40 ms saving**. ~4 hr of work; carry analysis at 13-bit limbs is the main risk.
+5. **Batch affine addition** — Barretenberg's secret sauce. Replaces Jacobian mixed-add with affine-add + Montgomery batch inversion. Big payoff (~1.5×) but invasive (multi-week project).
 
 ---
 
