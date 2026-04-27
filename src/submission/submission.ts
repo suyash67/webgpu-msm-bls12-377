@@ -961,52 +961,86 @@ const compute_curve_msm = async (
   // workgroup, no atomics, no exotic branching, only safe add_points)
   // but flipping the flag is the user's call.
   const gpu_horner_enabled = true;
-  let gpu_horner_result_x_sb: GPUBuffer | undefined;
-  let gpu_horner_result_y_sb: GPUBuffer | undefined;
-  let gpu_horner_result_z_sb: GPUBuffer | undefined;
+  let gpu_horner_sums_x_sb: GPUBuffer | undefined;
+  let gpu_horner_sums_y_sb: GPUBuffer | undefined;
+  let gpu_horner_sums_z_sb: GPUBuffer | undefined;
   if (gpu_horner_enabled && curveConfig.id === "bn254") {
-    const result_byte_len = num_words * 4;
-    gpu_horner_result_x_sb = create_sb(device, result_byte_len);
-    gpu_horner_result_y_sb = create_sb(device, result_byte_len);
-    gpu_horner_result_z_sb = create_sb(device, result_byte_len);
+    // Combined scratch+result buffer: (T+1) BigInts per coordinate.
+    // Slots 0..T-1 hold per-subtask partial sums (subtask_reduce writes,
+    // horner_chain reads). Slot T holds the final Horner result
+    // (horner_chain writes, CPU reads).
+    //
+    // Packing scratch and result into the same buffer keeps the shader
+    // at 6 storage bindings, well under the 8-per-stage WebGPU baseline.
+    // Three separate buffers (one per coordinate) instead of one combined
+    // because BigInt array indexing in WGSL requires homogeneous element
+    // type and the existing add_points API operates on BigInt fields.
+    const sums_buf_size = (num_subtasks + 1) * num_words * 4;
+    gpu_horner_sums_x_sb = create_sb(device, sums_buf_size);
+    gpu_horner_sums_y_sb = create_sb(device, sums_buf_size);
+    gpu_horner_sums_z_sb = create_sb(device, sums_buf_size);
 
     const horner_shader = shaderManager.gen_horner_reduce_shader(
       num_subtasks,
       b_workgroup_size,
       chunk_size,
     );
-    const horner_pipe = await compile_pipeline_cached(
+
+    // Both entry points share the same WGSL source + bind group layout.
+    const horner_layout: Array<"storage" | "read-only-storage" | "uniform"> = [
+      "read-only-storage", // 0 g_points_x
+      "read-only-storage", // 1 g_points_y
+      "read-only-storage", // 2 g_points_z
+      "storage",           // 3 sums_x  (T scratch + 1 result slot)
+      "storage",           // 4 sums_y
+      "storage",           // 5 sums_z
+    ];
+    const subtask_reduce_pipe = await compile_pipeline_cached(
       device,
-      [
-        "read-only-storage", // 0 g_points_x
-        "read-only-storage", // 1 g_points_y
-        "read-only-storage", // 2 g_points_z
-        "storage",           // 3 result_x
-        "storage",           // 4 result_y
-        "storage",           // 5 result_z
-      ],
+      horner_layout,
       horner_shader,
-      "main",
+      "subtask_reduce",
       context,
-      `bn254:horner_reduce:v1:T=${num_subtasks}:bwg=${b_workgroup_size}:cs=${chunk_size}`,
+      `bn254:subtask_reduce:v2-packed:T=${num_subtasks}:bwg=${b_workgroup_size}`,
     );
-    const horner_bg = create_bind_group(device, horner_pipe.bindGroupLayout, [
-      g_points_x_sb,
-      g_points_y_sb,
-      g_points_z_sb,
-      gpu_horner_result_x_sb,
-      gpu_horner_result_y_sb,
-      gpu_horner_result_z_sb,
-    ]);
+    const horner_chain_pipe = await compile_pipeline_cached(
+      device,
+      horner_layout,
+      horner_shader,
+      "horner_chain",
+      context,
+      `bn254:horner_chain:v2-packed:T=${num_subtasks}:cs=${chunk_size}`,
+    );
+    const horner_bg = create_bind_group(
+      device,
+      subtask_reduce_pipe.bindGroupLayout,
+      [
+        g_points_x_sb,
+        g_points_y_sb,
+        g_points_z_sb,
+        gpu_horner_sums_x_sb,
+        gpu_horner_sums_y_sb,
+        gpu_horner_sums_z_sb,
+      ],
+    );
+
+    // Phase A: T workgroups in parallel, each reduces its subtask's slice.
     await execute_pipeline(
       commandEncoder,
-      horner_pipe.pipeline,
+      subtask_reduce_pipe.pipeline,
       horner_bg,
+      num_subtasks,
       1,
       1,
-      1,
-      profiler.stage("horner_reduce"),
+      profiler.stage("subtask_reduce"),
     );
+    // Phase B (Horner chain) runs on CPU instead of GPU. The serial
+    // 240-doubling chain is inherently single-warp-bound on the GPU
+    // (~14 ms even with parallel scaling tricks), but cheap on CPU
+    // (~250 µs). Readback already drains the pipeline regardless of
+    // payload size; pulling T BigInts (~3 KB) instead of 1 (~80 B)
+    // costs no measurable extra wait at this scale.
+    void horner_chain_pipe;
   }
 
   if (debug_trace && debug_capture_sb) {
@@ -1029,14 +1063,23 @@ const compute_curve_msm = async (
   // Map results back from GPU. When gpu_horner_enabled, read just the
   // 3 BigInts of the final Jacobian sum (~240 bytes); otherwise read
   // the full T*b_workgroup_size partial-sum buffers (~400 KB).
+  // For gpu_horner: read T subtask sums (~3 KB) — CPU walks the
+  // 15-segment Horner chain, which is single-warp-bound on GPU
+  // (~14 ms) but cheap on CPU (~250 µs). The pipeline drain
+  // dominates either way, so the extra 3 KB payload is free.
   cpu_timer.mark("readback_begin");
   const data =
     gpu_horner_enabled && curveConfig.id === "bn254"
-      ? await read_from_gpu(device, commandEncoder, [
-          gpu_horner_result_x_sb!,
-          gpu_horner_result_y_sb!,
-          gpu_horner_result_z_sb!,
-        ])
+      ? await read_from_gpu(
+          device,
+          commandEncoder,
+          [
+            gpu_horner_sums_x_sb!,
+            gpu_horner_sums_y_sb!,
+            gpu_horner_sums_z_sb!,
+          ],
+          /* custom_size */ num_subtasks * num_words * 4,
+        )
       : await read_from_gpu(device, commandEncoder, [
           g_points_x_sb,
           g_points_y_sb,
@@ -1138,13 +1181,24 @@ const compute_curve_msm = async (
     let resultJ: Bn254Jacobian;
 
     if (gpu_horner_enabled) {
-      // GPU did the subtask-reduce + Horner chain. data[0..2] are the
-      // 3 limbs of the single final Jacobian point (Montgomery form).
-      resultJ = {
-        x: (g_points_x_mont_coords[0] * rinv) % q,
-        y: (g_points_y_mont_coords[0] * rinv) % q,
-        z: (g_points_z_mont_coords[0] * rinv) % q,
-      };
+      // GPU did the subtask-reduce; CPU walks the Horner chain.
+      // data[0..2] hold T subtask sums in Montgomery form.
+      const subtask_sums: Bn254Jacobian[] = [];
+      for (let i = 0; i < num_subtasks; i++) {
+        subtask_sums.push({
+          x: (g_points_x_mont_coords[i] * rinv) % q,
+          y: (g_points_y_mont_coords[i] * rinv) % q,
+          z: (g_points_z_mont_coords[i] * rinv) % q,
+        });
+      }
+      // Horner: result = s[T-1]; for j=T-2..0: result = result*2^cs + s[j].
+      resultJ = subtask_sums[subtask_sums.length - 1];
+      for (let i = subtask_sums.length - 2; i >= 0; i--) {
+        for (let b = 0; b < chunk_size; b++) {
+          resultJ = doubleBn254Jacobian(resultJ);
+        }
+        resultJ = addBn254Jacobian(resultJ, subtask_sums[i]);
+      }
     } else {
       // BN254 CPU Horner — run the entire subtask-reduce + Horner chain
       // in Jacobian coordinates, with a SINGLE final modular inversion

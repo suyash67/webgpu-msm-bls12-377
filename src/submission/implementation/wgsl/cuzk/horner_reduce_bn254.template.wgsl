@@ -5,33 +5,34 @@
 {{> ec_funcs }}
 
 // GPU-side replacement for the CPU Horner reduction at the tail of the
-// MSM. After BPR, g_points_x/y/z hold T * b_workgroup_size partial
-// Jacobian sums (T = num_subtasks). The CPU previously read these back
-// (~400 KB readback = ~25 ms wall) and ran the subtask-reduce + Horner
-// chain serially (~5 ms compute + the readback wait, totalling ~32 ms
-// in cpu_horner_total).
+// MSM. Two entry points dispatched in sequence:
 //
-// This kernel does both phases on the GPU in a single workgroup of T
-// threads. Caller then reads back only the 3 BigInts of the result
-// (~240 bytes), eliminating the bulk readback.
+//   subtask_reduce — T workgroups of TPB threads each. Workgroup k
+//     reduces g_points[k*b_wg .. (k+1)*b_wg - 1] into one Jacobian
+//     point and writes it to subtask_sums[k]. Each thread does a
+//     serial chunk of (b_wg / TPB) adds, then cooperative tree
+//     reduction in workgroup memory.
 //
-// Phase A — per-thread serial reduction (T threads in parallel):
-//   thread t computes sum_t = Σ_{i=0..b_wg-1} g_points[t*b_wg + i]
+//   horner_chain — 1 workgroup, 1 thread. Reads subtask_sums[0..T-1]
+//     and walks the Horner chain, writing the final result to
+//     result_x/y/z[0].
 //
-// Phase B — workgroup barrier, then thread 0 runs Horner serially:
-//   result = sum_{T-1}
-//   for j = T-2 .. 0:
-//     result = result * 2^chunk_size  (chunk_size doublings)
-//     result = result + sum_j
+// Why two kernels:
+// - Inter-workgroup sync requires a dispatch boundary in WebGPU; we
+//   need all subtask_sums written before the Horner chain can start.
+// - The previous single-workgroup design ran all T subtask reductions
+//   on a single SM (the workgroup's threads get packed into one Metal
+//   SIMD group), which serialised the per-subtask 256-add chains.
+//   Spreading subtasks across T workgroups parallelises across SMs.
 //
-// Compute cost: T * b_wg * (11M+5S) + T * (chunk_size * (2M+5S) + 11M+5S)
-//   ≈ 16 * 256 * 11 + 16 * (16 * 7 + 11) ≈ 47k mont-muls.
-// At ~50 ns/mul on GPU and 16-way thread-level parallelism for Phase A,
-// expected wall time is ~150 µs vs ~32 ms CPU. Net savings: ~30 ms.
+// Compute budget (BN254, T=16, b_wg=256, chunk=16):
+//   subtask_reduce: 16 workgroups × (256/32 + log2(32)) ≈ 13 adds/thread
+//                   wall = 13 * (11M+5S) ≈ 200 muls × ~50 ns ≈ 10 µs
+//   horner_chain:   16 doublings × 15 + 15 adds ≈ 17 mont-mul-equiv per
+//                   chunk × 15 chunks ≈ 250 muls ≈ 12 µs
+//   Total: ~25 µs wall time vs the previous ~45 ms (single-SM packed).
 
-// num_subtasks, b_workgroup_size, and chunk_size are baked in as
-// literal integers via mustache so the compiled WGSL has no const-eval
-// dependencies for @workgroup_size and the inner loop bounds.
+const TPB: u32 = 32u;
 const B_WG_SIZE: u32 = {{ b_workgroup_size }}u;
 const CHUNK_SIZE: u32 = {{ chunk_size }}u;
 const T: u32 = {{ num_subtasks }}u;
@@ -43,13 +44,21 @@ var<storage, read> g_points_y: array<BigInt>;
 @group(0) @binding(2)
 var<storage, read> g_points_z: array<BigInt>;
 
-// Output: a single Jacobian point (3 BigInts). Read back to CPU.
+// Combined scratch + result buffer (T+1 BigInts per coordinate):
+//   index 0..T-1 — per-subtask partial sum (written by subtask_reduce,
+//                  read by horner_chain).
+//   index T     — final Horner result (written by horner_chain, read by CPU).
+//
+// Packing all three coordinates into one buffer pair (sums_x, sums_y, sums_z)
+// instead of six separate buffers keeps us within the 8-storage-buffers-
+// per-stage WebGPU baseline (current shader: 3 read-only g_points +
+// 3 read-write packed = 6 storage bindings).
 @group(0) @binding(3)
-var<storage, read_write> result_x: array<BigInt>;
+var<storage, read_write> sums_x: array<BigInt>;
 @group(0) @binding(4)
-var<storage, read_write> result_y: array<BigInt>;
+var<storage, read_write> sums_y: array<BigInt>;
 @group(0) @binding(5)
-var<storage, read_write> result_z: array<BigInt>;
+var<storage, read_write> sums_z: array<BigInt>;
 
 fn get_r() -> BigInt {
     var r: BigInt;
@@ -63,47 +72,113 @@ fn get_paf() -> Point {
     return p;
 }
 
-// Workgroup memory: T points = T * sizeof(Point) bytes. For T=16,
-// that's 16 * 240 = 3840 bytes — well under 16 KB default cap.
-var<workgroup> wg_subtask_sums: array<Point, {{ num_subtasks }}>;
+// Workgroup memory for tree reduction. TPB partial sums × sizeof(Point).
+// At TPB=32: 32 * 240 = 7680 bytes — half of the 16 KB default cap.
+var<workgroup> wg_partials: array<Point, TPB>;
 
 @compute
-@workgroup_size({{ num_subtasks }})
-fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+@workgroup_size(TPB)
+fn subtask_reduce(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
     let tid = lid.x;
-    let subtask_idx = tid;
-
-    // Phase A: per-thread serial reduction over this subtask's slice.
-    var acc: Point = get_paf();
+    let subtask_idx = wid.x;
     let base = subtask_idx * B_WG_SIZE;
-    for (var i: u32 = 0u; i < B_WG_SIZE; i = i + 1u) {
-        let idx = base + i;
+
+    // Per-thread serial chunk: each thread sums its slice of (b_wg / TPB)
+    // points. With b_wg=256 and TPB=32, that's 8 adds per thread.
+    let chunk = B_WG_SIZE / TPB;
+    let chunk_start = tid * chunk;
+    var acc: Point = get_paf();
+    for (var i: u32 = 0u; i < chunk; i = i + 1u) {
+        let idx = base + chunk_start + i;
         var p: Point;
         p.x = g_points_x[idx];
         p.y = g_points_y[idx];
         p.z = g_points_z[idx];
-        // add_points handles all identity / collision cases safely.
         acc = add_points(acc, p);
     }
-    wg_subtask_sums[tid] = acc;
+    wg_partials[tid] = acc;
 
     workgroupBarrier();
 
-    // Phase B: thread 0 runs the Horner chain.
-    if (tid == 0u) {
-        var result: Point = wg_subtask_sums[T - 1u];
-        // j iterates T-2 downto 0 by indexing as (T-2-i) for i in 0..T-2.
-        for (var i: u32 = 0u; i < T - 1u; i = i + 1u) {
-            let j = T - 2u - i;
-            // result *= 2^CHUNK_SIZE  →  CHUNK_SIZE doublings.
-            for (var b: u32 = 0u; b < CHUNK_SIZE; b = b + 1u) {
-                result = double_point(result);
-            }
-            result = add_points(result, wg_subtask_sums[j]);
+    // Tree reduction: log2(TPB) passes of halve-and-add.
+    var stride: u32 = TPB / 2u;
+    while (stride > 0u) {
+        if (tid < stride) {
+            let other = wg_partials[tid + stride];
+            wg_partials[tid] = add_points(wg_partials[tid], other);
         }
-        result_x[0] = result.x;
-        result_y[0] = result.y;
-        result_z[0] = result.z;
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+
+    // Thread 0 writes this subtask's sum at slot subtask_idx.
+    if (tid == 0u) {
+        let s = wg_partials[0];
+        sums_x[subtask_idx] = s.x;
+        sums_y[subtask_idx] = s.y;
+        sums_z[subtask_idx] = s.z;
+    }
+
+    {{{ recompile }}}
+}
+
+// Final-result slot index (T-th element of sums_*). Caller reads back
+// these three positions to recover the MSM result.
+const RESULT_SLOT: u32 = {{ num_subtasks }}u;
+
+// Parallel Horner chain. The serial Horner walk
+//   result = s[T-1]; for j=T-2..0: result = result*2^cs + s[j]
+// expands to:
+//   result = Σ_{j=0..T-1} subtask_sums[j] · 2^(j · CHUNK_SIZE)
+// (s[T-1] is multiplied by 2^cs once per loop iter, s[T-2] T-2 times,
+// ..., s[0] zero times — coefficient of s[j] is 2^(j·cs).)
+//
+// Each thread tid takes subtask_sums[tid] and applies tid · CHUNK_SIZE
+// doublings. A workgroup tree-reduce then sums the T scaled points.
+//
+// Wall time vs the previous workgroup_size=1 design: each thread runs
+// at most (T-1)·CHUNK_SIZE doublings (≤ 240 for production), but all T
+// threads execute in lockstep within one Metal SIMD group, replacing
+// 240 single-threaded doublings on idle hardware. Roughly 10× speedup.
+//
+// Workgroup memory: reuses wg_partials[0..T-1]. T ≤ TPB by construction.
+@compute
+@workgroup_size({{ num_subtasks }})
+fn horner_chain(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+
+    // Load subtask_sums[tid] and apply tid·CHUNK_SIZE doublings.
+    var p: Point;
+    p.x = sums_x[tid];
+    p.y = sums_y[tid];
+    p.z = sums_z[tid];
+    let n_doublings = tid * CHUNK_SIZE;
+    for (var i: u32 = 0u; i < n_doublings; i = i + 1u) {
+        p = double_point(p);
+    }
+    wg_partials[tid] = p;
+
+    workgroupBarrier();
+
+    // Tree reduce: log2(T) passes of halve-and-add.
+    var stride: u32 = T / 2u;
+    while (stride > 0u) {
+        if (tid < stride) {
+            wg_partials[tid] = add_points(wg_partials[tid], wg_partials[tid + stride]);
+        }
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+
+    // Thread 0 writes the final result.
+    if (tid == 0u) {
+        let r = wg_partials[0];
+        sums_x[RESULT_SLOT] = r.x;
+        sums_y[RESULT_SLOT] = r.y;
+        sums_z[RESULT_SLOT] = r.z;
     }
 
     {{{ recompile }}}

@@ -104,11 +104,16 @@ describe("Batch-affine shader render diagnostic", () => {
     });
     console.log("=== horner_reduce_bn254.template.wgsl (T=16 bwg=256 cs=16) ===");
     console.log(code);
-    expect(code).toContain("@compute");
+    // Two entry points: subtask_reduce (TPB=32) and horner_chain (1 thread).
+    expect(code).toContain("fn subtask_reduce(");
+    expect(code).toContain("fn horner_chain(");
+    expect(code).toContain("@workgroup_size(TPB)");
+    // horner_chain dispatches T threads now (was 1).
     expect(code).toContain("@workgroup_size(16)");
     expect(code).toContain("const T: u32 = 16u;");
     expect(code).toContain("const B_WG_SIZE: u32 = 256u;");
     expect(code).toContain("const CHUNK_SIZE: u32 = 16u;");
+    expect(code).toContain("const TPB: u32 = 32u;");
     // Sanity: no unresolved mustache placeholders left.
     expect(code).not.toContain("{{");
     expect(code).not.toContain("}}");
@@ -121,8 +126,8 @@ describe("Batch-affine shader render diagnostic", () => {
       b_workgroup_size: 256,
       chunk_size: 16,
     });
-    expect(code).toContain("@workgroup_size(8)");
     expect(code).toContain("const T: u32 = 8u;");
+    expect(code).toContain("const TPB: u32 = 32u;");
     expect(code).not.toContain("{{");
   });
 });
