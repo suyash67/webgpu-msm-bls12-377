@@ -200,6 +200,58 @@ export const RooflineBench: React.FC<Props> = ({
           </table>
 
           <h3 style={{ margin: "12px 0 8px" }}>
+            Phase D — BPR inner-loop variants (real MSM, N=2^16)
+          </h3>
+          <table style={{ borderCollapse: "collapse", fontSize: 12 }}>
+            <thead>
+              <tr style={{ background: "#eee" }}>
+                <th style={{ padding: 4 }}>variant</th>
+                <th style={{ padding: 4 }}>bpr_1 median (ms)</th>
+                <th style={{ padding: 4 }}>p10</th>
+                <th style={{ padding: 4 }}>p90</th>
+                <th style={{ padding: 4 }}>vs legacy bpr_1</th>
+                <th style={{ padding: 4 }}>wall median (ms)</th>
+                <th style={{ padding: 4 }}>vs legacy wall</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(() => {
+                const legacy = report.inner_loop_variants[0];
+                const legacyBpr = legacy ? legacy.bpr_1_ms.median : NaN;
+                const legacyWall = legacy ? legacy.end_to_end_ms.median : NaN;
+                return report.inner_loop_variants.map((v, idx) => (
+                  <tr
+                    key={v.label}
+                    style={
+                      v.label.startsWith("assume_affine")
+                        ? { background: "#e6ffe6" }
+                        : {}
+                    }
+                  >
+                    <td style={{ padding: 4 }}>{v.label}</td>
+                    <td style={{ padding: 4 }}>{fmtMs(v.bpr_1_ms.median)}</td>
+                    <td style={{ padding: 4 }}>{fmtMs(v.bpr_1_ms.p10)}</td>
+                    <td style={{ padding: 4 }}>{fmtMs(v.bpr_1_ms.p90)}</td>
+                    <td style={{ padding: 4 }}>
+                      {idx === 0 || !Number.isFinite(legacyBpr)
+                        ? "—"
+                        : `-${(legacyBpr - v.bpr_1_ms.median).toFixed(1)} ms`}
+                    </td>
+                    <td style={{ padding: 4 }}>
+                      {fmtMs(v.end_to_end_ms.median)}
+                    </td>
+                    <td style={{ padding: 4 }}>
+                      {idx === 0 || !Number.isFinite(legacyWall)
+                        ? "—"
+                        : `-${(legacyWall - v.end_to_end_ms.median).toFixed(1)} ms`}
+                    </td>
+                  </tr>
+                ));
+              })()}
+            </tbody>
+          </table>
+
+          <h3 style={{ margin: "12px 0 8px" }}>
             Phase C — roofline references
           </h3>
           <table style={{ borderCollapse: "collapse", fontSize: 12 }}>

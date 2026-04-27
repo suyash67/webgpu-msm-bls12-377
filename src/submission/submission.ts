@@ -219,6 +219,12 @@ export const compute_bn254_msm_batch_affine = async (
   // Microbench-only: caller passes `{}` to receive the GPU profile array
   // in `.profile` after the await.
   profile_capture?: { profile: { label: string; ms: number }[] | null },
+  // BPR stage_1 inner-loop variant. 'legacy' (default) = full add_points
+  // with collision check, the production-stable path. 'mixed_safe' =
+  // mixed-add for m, full add for g. 'assume_affine' = mixed-add for m
+  // and no-collision Jacobian for g (saves ~13-25 ms but requires
+  // batch-affine SMVP buckets and is sensitive to Tint codegen).
+  bpr_inner_loop: "legacy" | "mixed_safe" | "assume_affine" = "legacy",
 ): Promise<{ x: bigint; y: bigint }> =>
   compute_curve_msm(
     Buffer.alloc(0),
@@ -233,6 +239,7 @@ export const compute_bn254_msm_batch_affine = async (
     true, // use_batch_affine_smvp
     bpr_bench_flags,
     profile_capture,
+    bpr_inner_loop,
   );
 
 /**
@@ -535,6 +542,9 @@ const compute_curve_msm = async (
   // end of the call (or null when timestamp-query is unavailable).
   // Pass `{}` and read profile_capture.profile after the await.
   profile_capture?: { profile: { label: string; ms: number }[] | null },
+  // BPR stage_1 inner-loop variant. See compute_bn254_msm_batch_affine
+  // for the full description. Default 'legacy' (production-stable).
+  bpr_inner_loop: "legacy" | "mixed_safe" | "assume_affine" = "legacy",
 ): Promise<{ x: bigint; y: bigint }> => {
   const curveParams = compute_misc_params(
     curveConfig.baseFieldModulus,
@@ -926,13 +936,12 @@ const compute_curve_msm = async (
   //     add_points_mixed_no_collision for m only, keeps full safe
   //     add_points for g. Avoids the no_collision-on-g pattern that
   //     tripped the GPU previously. Recommended first attempt.
-  const bpr_assume_affine = false;
-  const bpr_mixed_safe = false;
-  if (bpr_assume_affine && bpr_mixed_safe) {
-    throw new Error(
-      "bpr_assume_affine and bpr_mixed_safe are mutually exclusive",
-    );
-  }
+  // The two flags are derived from the caller's `bpr_inner_loop`
+  // parameter. They were previously hard-coded `false`; routing them
+  // through a single tri-state argument lets callers (e.g. the
+  // roofline bench) flip between variants without touching this file.
+  const bpr_assume_affine = bpr_inner_loop === "assume_affine";
+  const bpr_mixed_safe = bpr_inner_loop === "mixed_safe";
   const bpr_shader = shaderManager.gen_bpr_shader(
     b_workgroup_size,
     /* capture_debug */ !!debug_trace,

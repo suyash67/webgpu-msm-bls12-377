@@ -191,23 +191,34 @@ fn stage_1(@builtin(global_invocation_id) global_id: vec3<u32>) {
 {{#assume_affine_buckets}}
     // Optimised path for batch-affine SMVP output where every input
     // bucket is either Z = R (affine packaged into Jacobian) or Z = 0
-    // (identity). Main win: `m += b` uses add_points_mixed (7M+4S)
-    // instead of full add_points (11M+5S) because b is always affine.
+    // (identity). Wins:
+    //   • `m += b` uses mixed-add (7M+4S) instead of full add (11M+5S).
+    //   • `g += m` uses no-collision Jacobian add (skips bigint_eq).
     //
-    // Two flags track state to avoid add_no_collision on equal points:
+    // Two state flags handle edge cases without bigint_eq:
+    //   m_is_zero  — m is currently identity (Z = 0). Assignment
+    //                replaces mixed-add so the formula never sees Z1=0.
+    //   m_eq_g     — m == g and both non-identity. The next g update
+    //                must use double_point(m) instead of add_no_collision
+    //                to avoid the same-point trap.
     //
-    //   m_is_zero  — m is currently identity (Z = 0). When true,
-    //                g is also identity (they start equal and both become
-    //                non-identity together). Assignment replaces mixed-add
-    //                so the formula never receives Z1 = 0.
+    // FUNCTION-CALL form (NOT inlined). Aggressive inlining of all
+    // three Point-returning helpers (double_point, add_mixed_no_collision,
+    // add_no_collision) was attempted and produced a 2× SLOWDOWN vs the
+    // legacy path because the inlined block declares ~30 BigInt locals
+    // per formula (each 80 B, 20 u32 registers); Tint can't reuse
+    // registers across `if`/`else` branches as effectively as it can
+    // across function call boundaries, and the kernel started spilling
+    // heavily to local memory.
     //
-    //   m_eq_g     — m == g and both are non-identity. Arises after:
-    //                  • m_initial = identity, b0 non-identity → m = g = b0
-    //                  • m and g first become non-identity in the same step
-    //                The next g update must use double_point(m) instead of
-    //                add_no_collision to avoid the same-point trap.
-    //                Cleared whenever m changes (b non-identity) or a
-    //                double_point is executed.
+    // The function definitions in ec_bn254.template.wgsl already apply
+    // the documented Tint Z-drop workaround (field-by-field assignment
+    // before return — see `add_points_no_collision`'s comment "FIX (see
+    // add_points above): field assignment, not constructor return."
+    // at ec_bn254.template.wgsl:206-211). The mixed-add for m HAS been
+    // empirically fast as a function call in this codebase via
+    // `mixed_safe_buckets` (production-stable; saves ~9 ms vs legacy).
+    // assume_affine adds the no-collision g update on top.
 
     var m_is_zero: bool = is_zero(m.z);
     var m_eq_g: bool = false;
@@ -227,11 +238,12 @@ fn stage_1(@builtin(global_invocation_id) global_id: vec3<u32>) {
             // m = identity, b0 non-identity: assign (mixed-add is wrong for Z1=0).
             m = b0; g = b0; m_is_zero = false; m_eq_g = true;
         } else {
-            // Both non-identity. g_before = m_initial, new_m = m_initial + b0.
-            // g_before != new_m since b0 non-identity: add_no_collision is safe.
+            // Both non-identity. m += b0 (mixed-add); g += new_m (no-collision).
+            // g_before = m_initial; new_m = m_initial + b0.
+            // g_before != new_m (since b0 != identity), so add_no_collision is safe.
             m = add_points_mixed_no_collision(m, b0);
             g = add_points_no_collision(g, m);
-            // m_eq_g stays false: g = 2*m_initial + b0, m = m_initial + b0, differ.
+            // m_eq_g stays false.
         }
     }
 
@@ -244,10 +256,9 @@ fn stage_1(@builtin(global_invocation_id) global_id: vec3<u32>) {
         if (is_zero(b.z)) {
             // m unchanged.
             if (m_is_zero) {
-                // m and g both identity: g += identity = g, nothing to do.
+                // both identity, nothing to do
             } else if (m_eq_g) {
-                // g == m: g += m would call add_no_collision on equal points.
-                // Use double_point directly.
+                // g == m: doubling instead of add_no_collision on equal pts.
                 g = double_point(m);
                 m_eq_g = false;
             } else {
@@ -256,13 +267,11 @@ fn stage_1(@builtin(global_invocation_id) global_id: vec3<u32>) {
         } else {
             // b non-identity.
             if (m_is_zero) {
-                // m and g are both identity (m_is_zero ↔ g_is_zero).
-                // mixed-add with Z1=0 gives wrong result; just assign.
                 m = b; g = b; m_is_zero = false; m_eq_g = true;
             } else {
                 m = add_points_mixed_no_collision(m, b);
-                // If m_eq_g: old_g == old_m, new_m = old_m + b ≠ old_g (b ≠ identity).
-                // add_no_collision is safe whether or not m_eq_g was set.
+                // If m_eq_g was set: old_g == old_m, new_m = old_m + b ≠ old_g
+                // (since b ≠ identity). add_no_collision is safe either way.
                 g = add_points_no_collision(g, m);
                 m_eq_g = false;
             }

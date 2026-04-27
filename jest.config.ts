@@ -180,6 +180,11 @@ export default {
   // A map from regular expressions to paths to transformers
   transform: {
     "^.+\\.[cm]?[jt]sx?$": "babel-jest",
+    // Load .wgsl files as raw strings (matches webpack's raw-loader
+    // behaviour). Without this, ShaderManager's imports of
+    // *.template.wgsl crash Jest's parser at the `{{> structs }}`
+    // Mustache directive. See jest-wgsl-transform.cjs.
+    "\\.wgsl$": "<rootDir>/jest-wgsl-transform.cjs",
   },
 
   // An array of regexp pattern strings that are matched against all source file paths, matched files will skip transformation

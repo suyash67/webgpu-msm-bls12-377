@@ -170,8 +170,12 @@ const runBprVariant = async (
   warmups: number,
   measures: number,
   log: (line: string) => void,
+  bpr_inner_loop: "legacy" | "mixed_safe" | "assume_affine" = "legacy",
 ): Promise<BprVariantResult> => {
-  log(`  [${label}] starting (flags=${JSON.stringify(flags)})`);
+  log(
+    `  [${label}] starting (flags=${JSON.stringify(flags)}, ` +
+      `inner_loop=${bpr_inner_loop})`,
+  );
 
   // Warmup: discarded. First run pays the shader compile + pipeline
   // cache miss for this specific flag combination. Each warmup run is
@@ -187,6 +191,8 @@ const runBprVariant = async (
         scalarsSlice,
         false,
         flags,
+        undefined,
+        bpr_inner_loop,
       );
     } catch (e: unknown) {
       warmup_errors++;
@@ -224,6 +230,7 @@ const runBprVariant = async (
         false,
         flags,
         cap,
+        bpr_inner_loop,
       );
       const t1 = performance.now();
       wall.push(t1 - t0);
@@ -511,6 +518,10 @@ const runRooflineVariants = async (
 export interface BprRooflineReport {
   input_size: number;
   variants: BprVariantResult[];
+  // Phase D: BPR inner-loop variants (real MSM, no bench flags).
+  // Used to measure the wall-time delta from flipping
+  // bpr_assume_affine on. Empty if Phase D wasn't run.
+  inner_loop_variants: BprVariantResult[];
   roofline: RooflineResult;
   diagnosis: string;
   end_to_end_at_size: { input_size: number; wall_ms: Stats }[];
@@ -663,6 +674,59 @@ export const runBprRoofline = async (
     log("=== Phase C: roofline references ===");
     const roofline = await runRooflineVariants(context, log);
 
+    // ---- Phase D: BPR inner-loop variant comparison ----
+    //
+    // Re-runs the warm-cached pipeline at N=2^16 with no bench flags
+    // (real algorithm, real result), but with each of the three BPR
+    // stage_1 inner-loop variants. The wall-time and bpr_1 deltas
+    // here are the real production-impact numbers we care about.
+    //
+    // Each variant compiles its own BPR pipeline (cache key includes
+    // assume_affine_buckets / mixed_safe_buckets), so first run pays
+    // a recompile. Warmups absorb that.
+    log("");
+    log("=== Phase D: BPR inner-loop variants (real MSM, N=2^16) ===");
+    const inner_loop_variants: BprVariantResult[] = [];
+    inner_loop_variants.push(
+      await runBprVariant(
+        context,
+        cached16,
+        scalars16_buf,
+        "legacy (full add_points)",
+        {},
+        WARMUP_RUNS,
+        MEASURE_RUNS,
+        log,
+        "legacy",
+      ),
+    );
+    inner_loop_variants.push(
+      await runBprVariant(
+        context,
+        cached16,
+        scalars16_buf,
+        "mixed_safe (mixed for m, full for g)",
+        {},
+        WARMUP_RUNS,
+        MEASURE_RUNS,
+        log,
+        "mixed_safe",
+      ),
+    );
+    inner_loop_variants.push(
+      await runBprVariant(
+        context,
+        cached16,
+        scalars16_buf,
+        "assume_affine (mixed for m, no-collision for g)",
+        {},
+        WARMUP_RUNS,
+        MEASURE_RUNS,
+        log,
+        "assume_affine",
+      ),
+    );
+
     // ---- Diagnosis ----
     const find = (label: string): BprVariantResult => {
       const v = variants.find((x) => x.label === label);
@@ -691,6 +755,29 @@ export const runBprRoofline = async (
     diag += ` Write share = ${((1 - v3_frac) * 100).toFixed(0)}% of V0 (V3 no-store fraction = ${v3_frac.toFixed(2)}). Dispatch+launch floor (V_NULL) = ${vNullMs.toFixed(2)} ms (${((vNullMs / v0.bpr_1_ms.median) * 100).toFixed(0)}% of V0).`;
     diag += ` Memory-only fraction = ${(v2_frac * 100).toFixed(0)}% of V0.`;
 
+    // Append Phase D summary to the diagnosis.
+    const ilv_legacy = inner_loop_variants[0];
+    const ilv_mixed = inner_loop_variants[1];
+    const ilv_aa = inner_loop_variants[2];
+    const legacy_bpr = ilv_legacy.bpr_1_ms.median;
+    const mixed_delta = legacy_bpr - ilv_mixed.bpr_1_ms.median;
+    const aa_delta = legacy_bpr - ilv_aa.bpr_1_ms.median;
+    const legacy_wall = ilv_legacy.end_to_end_ms.median;
+    const mixed_wall_delta = legacy_wall - ilv_mixed.end_to_end_ms.median;
+    const aa_wall_delta = legacy_wall - ilv_aa.end_to_end_ms.median;
+    diag +=
+      ` | Phase D (real MSM): bpr_1 legacy=${legacy_bpr.toFixed(1)} ms, ` +
+      `mixed_safe saves ${mixed_delta.toFixed(1)} ms (${(
+        (mixed_delta / legacy_bpr) *
+        100
+      ).toFixed(0)}%), ` +
+      `assume_affine saves ${aa_delta.toFixed(1)} ms (${(
+        (aa_delta / legacy_bpr) *
+        100
+      ).toFixed(0)}%). ` +
+      `Wall delta: mixed_safe ${mixed_wall_delta.toFixed(1)} ms, ` +
+      `assume_affine ${aa_wall_delta.toFixed(1)} ms.`;
+
     log("");
     log("=== Diagnosis ===");
     log(diag);
@@ -698,6 +785,7 @@ export const runBprRoofline = async (
     return {
       input_size: BPR_BENCH_INPUT_SIZE,
       variants,
+      inner_loop_variants,
       roofline,
       diagnosis: diag,
       end_to_end_at_size: end_to_end,
