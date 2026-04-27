@@ -29,7 +29,6 @@ import {
   create_and_write_ub,
   create_bind_group,
   create_bind_group_layout,
-  create_compute_pipeline,
   create_sb,
   read_from_gpu,
   execute_pipeline,
@@ -208,6 +207,18 @@ export const compute_bn254_msm_batch_affine = async (
   cachedBases: CachedBases,
   scalars: Buffer,
   log_result = true,
+  // Microbench-only forwarder. Defaults to {} (production behaviour).
+  // When any flag is set, the MSM result is bench-grade garbage —
+  // callers must not trust the returned x/y.
+  bpr_bench_flags: {
+    bench_null?: boolean;
+    bench_compute_only?: boolean;
+    bench_memory_only?: boolean;
+    bench_no_store?: boolean;
+  } = {},
+  // Microbench-only: caller passes `{}` to receive the GPU profile array
+  // in `.profile` after the await.
+  profile_capture?: { profile: { label: string; ms: number }[] | null },
 ): Promise<{ x: bigint; y: bigint }> =>
   compute_curve_msm(
     Buffer.alloc(0),
@@ -220,6 +231,8 @@ export const compute_bn254_msm_batch_affine = async (
     cachedBases,
     undefined,
     true, // use_batch_affine_smvp
+    bpr_bench_flags,
+    profile_capture,
   );
 
 /**
@@ -329,26 +342,67 @@ const compile_pipeline_cached = async (
   pipeline: GPUComputePipeline;
   bindGroupLayout: GPUBindGroupLayout;
 }> => {
+  // Proactive WGSL compile-error capture. The default
+  // `create_compute_pipeline` -> `createComputePipelineAsync` flow
+  // surfaces compile errors as a generic GPUPipelineError with the
+  // useless message "Invalid ShaderModule (unlabeled) is invalid due
+  // to a previous error" — losing the line number and the actual
+  // diagnostic. We instead build the shader module ourselves, await
+  // its compilationInfo, and surface every message to the console
+  // before constructing the pipeline. Same pattern as
+  // batch_affine.ts:compile_pipeline_for. Works whether or not a
+  // context is provided.
+  const compileOnce = async (): Promise<{
+    pipeline: GPUComputePipeline;
+    bindGroupLayout: GPUBindGroupLayout;
+  }> => {
+    const bindGroupLayout = create_bind_group_layout(device, bindLayoutTypes);
+    const m = device.createShaderModule({ code: shaderCode });
+    const info = await m.getCompilationInfo();
+    const errors: string[] = [];
+    for (const msg of info.messages) {
+      const tag = `[compile_pipeline_cached ${cacheKey} :: ${entryPoint}]`;
+      const where = `line ${msg.lineNum}, col ${msg.linePos}`;
+      const line = `${tag} ${msg.type}: ${msg.message} (${where})`;
+      if (msg.type === "error") {
+        console.error(line);
+        errors.push(line);
+      } else {
+        console.warn(line);
+      }
+    }
+    if (errors.length > 0) {
+      // Embed the actual error messages in the thrown error so the
+      // orchestrator can surface them in the UI log without requiring
+      // the user to have DevTools open.
+      throw new Error(
+        `WGSL compile failed for ${cacheKey}::${entryPoint}: ${errors.join(" | ")}`,
+      );
+    }
+    let pipeline: GPUComputePipeline;
+    try {
+      pipeline = await device.createComputePipelineAsync({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] }),
+        compute: { module: m, entryPoint },
+      });
+    } catch (e: unknown) {
+      // createComputePipelineAsync can reject with a GPUPipelineError
+      // even when getCompilationInfo() reported no errors (e.g. binding
+      // layout / WGSL semantic problems detected at pipeline build).
+      // Re-throw with cache-key context so the failure is attributable
+      // to a specific variant.
+      const msg = e instanceof Error ? e.message : String(e);
+      throw new Error(
+        `Pipeline build failed for ${cacheKey}::${entryPoint}: ${msg}`,
+      );
+    }
+    return { pipeline, bindGroupLayout };
+  };
+
   if (context === undefined) {
-    const bindGroupLayout = create_bind_group_layout(device, bindLayoutTypes);
-    const pipeline = await create_compute_pipeline(
-      device,
-      [bindGroupLayout],
-      shaderCode,
-      entryPoint,
-    );
-    return { pipeline, bindGroupLayout };
+    return compileOnce();
   }
-  return context.getOrCreatePipeline(cacheKey, async () => {
-    const bindGroupLayout = create_bind_group_layout(device, bindLayoutTypes);
-    const pipeline = await create_compute_pipeline(
-      device,
-      [bindGroupLayout],
-      shaderCode,
-      entryPoint,
-    );
-    return { pipeline, bindGroupLayout };
-  });
+  return context.getOrCreatePipeline(cacheKey, compileOnce);
 };
 
 // Intermediate Montgomery-form buffers captured during compute_curve_msm
@@ -466,6 +520,21 @@ const compute_curve_msm = async (
   // Output bucket_x/y/z layout is bit-identical, so BPR is unaffected.
   // Currently BN254 only.
   use_batch_affine_smvp = false,
+  // Microbench-only: forwarded into gen_bpr_shader. Mutates the BPR
+  // stage_1 inner loop and/or writes for diagnosis. Defaults are all
+  // false (production behaviour). Result correctness is not preserved
+  // when any flag is true — bench output should be discarded.
+  bpr_bench_flags: {
+    bench_null?: boolean;
+    bench_compute_only?: boolean;
+    bench_memory_only?: boolean;
+    bench_no_store?: boolean;
+  } = {},
+  // Microbench-only out-param: when supplied, the field `profile` is
+  // populated with the GPU profiler's raw {label, ms}[] report at the
+  // end of the call (or null when timestamp-query is unavailable).
+  // Pass `{}` and read profile_capture.profile after the await.
+  profile_capture?: { profile: { label: string; ms: number }[] | null },
 ): Promise<{ x: bigint; y: bigint }> => {
   const curveParams = compute_misc_params(
     curveConfig.baseFieldModulus,
@@ -869,7 +938,17 @@ const compute_curve_msm = async (
     /* capture_debug */ !!debug_trace,
     /* assume_affine_buckets */ bpr_assume_affine,
     /* mixed_safe_buckets */ bpr_mixed_safe,
+    /* bench_flags */ bpr_bench_flags,
   );
+  // Compact key derived from the bench flags. Forwarded into the bpr_1
+  // and bpr_2 pipeline cache keys so each variant compiles its own
+  // pipeline. Without this, V0's cached pipeline would be returned for
+  // V1's compile request and the bench-variant shader would never run.
+  const bpr_bench_key =
+    (bpr_bench_flags.bench_null ? "n" : "") +
+    (bpr_bench_flags.bench_compute_only ? "c" : "") +
+    (bpr_bench_flags.bench_memory_only ? "m" : "") +
+    (bpr_bench_flags.bench_no_store ? "s" : "");
   // 8 BigInts per thread × workgroup_size threads (subtask 0 only — the
   // diagnostic only inspects subtask 0). One BigInt = num_words u32s.
   const debug_capture_sb = debug_trace
@@ -898,6 +977,7 @@ const compute_curve_msm = async (
       curveConfig.id,
       bpr_assume_affine,
       bpr_mixed_safe,
+      bpr_bench_key,
     );
   }
 
@@ -946,6 +1026,7 @@ const compute_curve_msm = async (
       curveConfig.id,
       bpr_assume_affine,
       bpr_mixed_safe,
+      bpr_bench_key,
     );
   }
   cpu_timer.phaseFrom("bpr_host_total", "bpr_host_begin");
@@ -1094,6 +1175,13 @@ const compute_curve_msm = async (
   if (profile && log_result) {
     log_profile_report(profile, curveConfig.id, input_size);
   }
+  if (profile_capture !== undefined) {
+    profile_capture.profile = profile;
+  }
+  // Release the QuerySet + readback buffers. Without this, repeated
+  // MSM calls exhaust Metal's counter-sample-buffer pool after ~50
+  // invocations, making the next pass silently no-op (1-2 ms wall).
+  profiler.destroy();
 
   // Decode intermediate debug-trace staging buffers (if requested) before
   // we destroy the device and invalidate them.
@@ -2114,6 +2202,11 @@ const bpr_1 = async (
   curveId?: string,
   assume_affine_buckets = false,
   mixed_safe_buckets = false,
+  // Microbench-only. Passed through purely so the cache key can
+  // distinguish different bench-variant shaders. The shader CODE
+  // produced from these flags is built upstream and passed in
+  // as `shaderCode`.
+  bench_flags_key = "",
 ) => {
   let original_bucket_sum_x_sb;
   let original_bucket_sum_y_sb;
@@ -2173,7 +2266,7 @@ const bpr_1 = async (
       // Debug-capture variant compiles a different shader (Mustache flag),
       // so keys must not collide with the non-debug one.
       context,
-      `${curveId ?? "x"}:bpr1:${workgroup_size}:${num_columns}:${debug_capture_sb ? "dbg" : "nodbg"}:${assume_affine_buckets ? "aff" : mixed_safe_buckets ? "mxs-v2" : "gen"}`,
+      `${curveId ?? "x"}:bpr1:${workgroup_size}:${num_columns}:${debug_capture_sb ? "dbg" : "nodbg"}:${assume_affine_buckets ? "aff" : mixed_safe_buckets ? "mxs-v2" : "gen"}:bench=${bench_flags_key || "none"}`,
     );
   cpu_timer?.accumulate("compile_bpr1_shader", performance.now() - _b1_compile_t0);
 
@@ -2332,6 +2425,13 @@ const bpr_2 = async (
   curveId?: string,
   assume_affine_buckets = false,
   mixed_safe_buckets = false,
+  // Microbench-only — see bpr_1 for the rationale. stage_1 and
+  // stage_2 share the SAME shader source (one Mustache render
+  // produces both entry points), so the cache key must include the
+  // bench flags here too. Otherwise a V0 stage_2 pipeline would be
+  // returned for V1's compile request and the bench-flag changes to
+  // stage_1 would never take effect on the GPU.
+  bench_flags_key = "",
 ) => {
   // Parameters as a uniform buffer
   const params_bytes = numbers_to_u8s_for_gpu([
@@ -2352,7 +2452,7 @@ const bpr_2 = async (
       shaderCode,
       "stage_2",
       context,
-      `${curveId ?? "x"}:bpr2:${workgroup_size}:${num_columns}:${debug_capture_sb ? "dbg" : "nodbg"}:${assume_affine_buckets ? "aff" : mixed_safe_buckets ? "mxs-v2" : "gen"}`,
+      `${curveId ?? "x"}:bpr2:${workgroup_size}:${num_columns}:${debug_capture_sb ? "dbg" : "nodbg"}:${assume_affine_buckets ? "aff" : mixed_safe_buckets ? "mxs-v2" : "gen"}:bench=${bench_flags_key || "none"}`,
     );
   cpu_timer?.accumulate("compile_bpr2_shader", performance.now() - _b2_compile_t0);
 

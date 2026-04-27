@@ -40,6 +40,13 @@ var<uniform> params: vec3<u32>;
 var<storage, read_write> debug_capture: array<BigInt>;
 {{/capture_debug}}
 
+// Microbench sink. Used by bench_null and bench_no_store variants to
+// give the kernel one observable workgroup-level write per thread,
+// preventing the WGSL compiler from DCEing the entire kernel body.
+// Always declared (zero cost when unused). NOT a binding — workgroup
+// scope only.
+var<workgroup> bench_sink: atomic<u32>;
+
 fn get_r() -> BigInt {
     var r: BigInt;
 {{{ r_limbs }}}
@@ -112,6 +119,36 @@ fn store_g_point(t: u32, p: Point) {
     g_points_z[t] = p.z;
 }
 
+// Microbench helpers. Synthesize a Point from per-thread/per-iter seeds so
+// the compiler cannot constant-fold or DCE the inner-loop arithmetic in the
+// bench_compute_only variant. Z = R (Mont 1) keeps the synthesized point on
+// the non-identity branch of add_points (the realistic hot path). The X/Y
+// limbs are mathematically garbage but the bit pattern still drives every
+// montgomery_product, fr_sub, and fr_add — exercising real ALU cost.
+fn bench_synth_point(seed_a: u32, seed_b: u32) -> Point {
+    var p: Point;
+    p.x.limbs[0] = (seed_a ^ seed_b) | 1u;
+    for (var k = 1u; k < {{ num_words }}u; k = k + 1u) {
+        p.x.limbs[k] = seed_a + seed_b * k + 17u;
+    }
+    p.y = p.x;
+    p.z = get_r();
+    return p;
+}
+
+// Cheap mix-and-replace used by the bench_memory_only variant. XORs every
+// limb of `b` into `m`. Touches both inputs (so the loads can't be DCEd)
+// while running ~num_words u32 ops per call instead of ~400 (one Mont mul).
+fn bench_xor_into(a: Point, b: Point) -> Point {
+    var r: Point;
+    for (var k = 0u; k < {{ num_words }}u; k = k + 1u) {
+        r.x.limbs[k] = a.x.limbs[k] ^ b.x.limbs[k];
+        r.y.limbs[k] = a.y.limbs[k] ^ b.y.limbs[k];
+        r.z.limbs[k] = a.z.limbs[k] ^ b.z.limbs[k];
+    }
+    return r;
+}
+
 @compute
 @workgroup_size({{ workgroup_size }})
 fn stage_1(@builtin(global_invocation_id) global_id: vec3<u32>) {    
@@ -142,7 +179,13 @@ fn stage_1(@builtin(global_invocation_id) global_id: vec3<u32>) {
               buckets_per_thread + offset;
     }
 
+{{#bench_compute_only}}
+    // Microbench: synthesize the initial m so this load is also stripped.
+    var m = bench_synth_point(thread_id, idx);
+{{/bench_compute_only}}
+{{^bench_compute_only}}
     var m = load_bucket_sum(idx);
+{{/bench_compute_only}}
     var g = m;
 
 {{#assume_affine_buckets}}
@@ -313,6 +356,47 @@ fn stage_1(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // BPR running-sum pattern produces g == m whenever an identity
     // bucket follows a non-identity one in iter 0; add_points_no_collision
     // would silently return (0, 0, 0) and corrupt the reduction.
+    //
+    // Microbench variants (mutually exclusive flags, all default off):
+    //   bench_null          — skip inner loop entirely (V_NULL)
+    //   bench_compute_only  — strip bucket reads; keep adds (V1)
+    //   bench_memory_only   — strip adds; keep bucket reads (V2)
+    //   (none)              — production legacy add_points loop (V0/V3)
+    //
+    // The writes at the end of stage_1 are gated by bench_no_store
+    // separately (V3) so we can isolate write cost from inner-loop cost.
+{{#bench_null}}
+    // V_NULL: do nothing. Measures dispatch + thread-launch + the few
+    // header instructions; floor for everything else.
+{{/bench_null}}
+{{^bench_null}}
+{{#bench_compute_only}}
+    // V1: synthesize `b` per iteration so the bucket_sum_* reads are
+    // gone. Keep both add_points calls so the compute path is unchanged.
+    for (var i = 0u; i < buckets_per_thread - 1u; i ++) {
+        let idx = (num_threads_per_subtask - (thread_id % num_threads_per_subtask)) *
+                  buckets_per_thread - 1u - i;
+        let bi = offset + idx;
+        let b = bench_synth_point(thread_id ^ i, bi);
+        m = add_points(m, b);
+        g = add_points(g, m);
+    }
+{{/bench_compute_only}}
+{{^bench_compute_only}}
+{{#bench_memory_only}}
+    // V2: keep the bucket loads; replace add_points with cheap limb XOR.
+    // bench_xor_into touches both args, so the loads can't be DCEd.
+    for (var i = 0u; i < buckets_per_thread - 1u; i ++) {
+        let idx = (num_threads_per_subtask - (thread_id % num_threads_per_subtask)) *
+                  buckets_per_thread - 1u - i;
+        let bi = offset + idx;
+        let b = load_bucket_sum(bi);
+        m = bench_xor_into(m, b);
+        g = bench_xor_into(g, m);
+    }
+{{/bench_memory_only}}
+{{^bench_memory_only}}
+    // Production legacy path.
     for (var i = 0u; i < buckets_per_thread - 1u; i ++) {
         let idx = (num_threads_per_subtask - (thread_id % num_threads_per_subtask)) *
                   buckets_per_thread - 1u - i;
@@ -321,19 +405,33 @@ fn stage_1(@builtin(global_invocation_id) global_id: vec3<u32>) {
         m = add_points(m, b);
         g = add_points(g, m);
     }
+{{/bench_memory_only}}
+{{/bench_compute_only}}
+{{/bench_null}}
 {{/mixed_safe_buckets}}
 {{/assume_affine_buckets}}
 
+    let t = (subtask_idx / num_subtasks_per_bpr) *
+            (num_threads_per_subtask * num_subtasks_per_bpr) +
+            thread_id;
+
+{{#bench_skip_writes}}
+    // V_NULL / V3: skip the 6 storage writes (bucket_sum + g_points).
+    // Funnel one observable write per thread into the workgroup atomic
+    // sink so the WGSL compiler can't DCE the inner loop. atomicXor is
+    // the cheapest read-modify-write that can't be folded; it produces
+    // 1 LDS op per thread vs 6 storage writes in the production path.
+    atomicXor(&bench_sink, m.x.limbs[0] ^ g.x.limbs[0] ^ t);
+{{/bench_skip_writes}}
+{{^bench_skip_writes}}
     bucket_sum_x[idx] = m.x;
     bucket_sum_y[idx] = m.y;
     bucket_sum_z[idx] = m.z;
 
-    let t = (subtask_idx / num_subtasks_per_bpr) * 
-            (num_threads_per_subtask * num_subtasks_per_bpr) +
-            thread_id;
     g_points_x[t] = g.x;
     g_points_y[t] = g.y;
     g_points_z[t] = g.z;
+{{/bench_skip_writes}}
 
     {{{ recompile }}}
 }

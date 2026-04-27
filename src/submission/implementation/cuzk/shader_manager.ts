@@ -28,6 +28,7 @@ import batch_affine_finalize_shader from "../wgsl/cuzk/batch_affine_finalize.tem
 import batch_affine_finalize_collect_shader from "../wgsl/cuzk/batch_affine_finalize_collect.template.wgsl";
 import batch_affine_finalize_apply_shader from "../wgsl/cuzk/batch_affine_finalize_apply.template.wgsl";
 import horner_reduce_bn254_shader from "../wgsl/cuzk/horner_reduce_bn254.template.wgsl";
+import roofline_microbench_shader from "../wgsl/cuzk/roofline_microbench.template.wgsl";
 import fr_pow_funcs from "../wgsl/field/fr_pow.template.wgsl";
 import {
   compute_misc_params,
@@ -631,6 +632,12 @@ export class ShaderManager {
     capture_debug = false,
     assume_affine_buckets = false,
     mixed_safe_buckets = false,
+    bench_flags: {
+      bench_null?: boolean;
+      bench_compute_only?: boolean;
+      bench_memory_only?: boolean;
+      bench_no_store?: boolean;
+    } = {},
   ) {
     // BN254 BPR is a fork of the BLS12-377 one. The BN254 fork uses
     // short-Weierstrass Jacobian with an inline add-2007-bl in stage_2 and
@@ -660,6 +667,26 @@ export class ShaderManager {
       this.curveConfig.id === "bn254"
         ? bpr_bn254_shader
         : bpr_bls12_377_shader;
+
+    // Microbench flags. Mutually exclusive among {null, compute_only,
+    // memory_only}; bench_no_store is orthogonal (combinable with the
+    // others). bench_skip_writes is the union of bench_null and
+    // bench_no_store — both want to skip the storage writes.
+    const bench_null = !!bench_flags.bench_null;
+    const bench_compute_only = !!bench_flags.bench_compute_only;
+    const bench_memory_only = !!bench_flags.bench_memory_only;
+    const bench_no_store = !!bench_flags.bench_no_store;
+    const exclusive_count =
+      Number(bench_null) +
+      Number(bench_compute_only) +
+      Number(bench_memory_only);
+    if (exclusive_count > 1) {
+      throw new Error(
+        "gen_bpr_shader: bench_null, bench_compute_only, bench_memory_only are mutually exclusive",
+      );
+    }
+    const bench_skip_writes = bench_null || bench_no_store;
+
     const shaderCode = mustache.render(
       bpr_shader,
       {
@@ -676,6 +703,10 @@ export class ShaderManager {
         capture_debug,
         assume_affine_buckets,
         mixed_safe_buckets,
+        bench_null,
+        bench_compute_only,
+        bench_memory_only,
+        bench_skip_writes,
       },
       {
         structs,
@@ -720,6 +751,38 @@ export class ShaderManager {
         montgomery_product_funcs,
         field_funcs,
         ec_funcs: this.ec_funcs_for_curve(),
+      },
+    );
+  }
+
+  // Roofline microbenchmark kernels — see
+  // src/submission/implementation/wgsl/cuzk/roofline_microbench.template.wgsl.
+  // Three entry points compiled from a single source: mont_throughput
+  // (peak Mont mul), bandwidth_aos (peak AoS storage BW), bandwidth_soa
+  // (peak SoA storage BW). The two BW numbers' ratio bounds Phase 5's
+  // payoff for any kernel that's memory-bound on BigInt reads.
+  public gen_roofline_microbench_shader(
+    mont_inner_reps: number,
+    bw_inner_reps: number,
+  ): string {
+    return mustache.render(
+      roofline_microbench_shader,
+      {
+        word_size: this.word_size,
+        num_words: this.num_words,
+        n0: this.n0,
+        p_limbs: this.p_limbs,
+        r_limbs: this.r_limbs,
+        mask: this.mask,
+        two_pow_word_size: this.two_pow_word_size,
+        mont_inner_reps,
+        bw_inner_reps,
+      },
+      {
+        structs,
+        bigint_funcs,
+        montgomery_product_funcs,
+        field_funcs,
       },
     );
   }

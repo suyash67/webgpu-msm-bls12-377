@@ -351,6 +351,31 @@ export class Profiler {
     }
     return out;
   }
+
+  // Release the GPU resources backing this Profiler. Must be called
+  // exactly once after `report()` has resolved.
+  //
+  // On Apple Metal, each `createQuerySet` allocates from a shared
+  // counter-sample-buffer pool with a hard limit. Failing to destroy
+  // QuerySets across many MSM calls exhausts the pool — subsequent
+  // `createQuerySet` calls then fail with "Cannot allocate sample
+  // buffer", which silently invalidates the affected CommandBuffer
+  // and makes the dispatch a no-op. Symptoms: wall time ~1-2 ms with
+  // no visible error.
+  destroy(): void {
+    if (this.querySet !== null) {
+      this.querySet.destroy();
+      this.querySet = null;
+    }
+    if (this.resolveBuffer !== null) {
+      this.resolveBuffer.destroy();
+      this.resolveBuffer = null;
+    }
+    if (this.readBuffer !== null) {
+      this.readBuffer.destroy();
+      this.readBuffer = null;
+    }
+  }
 }
 
 /**
