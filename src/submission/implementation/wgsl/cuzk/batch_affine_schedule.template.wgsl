@@ -5,30 +5,18 @@
 
 // Per-round scheduler for the batch-affine SMVP pipeline.
 //
-// Dispatched ONCE PER SUBTASK PER ROUND, covering num_columns buckets
-// of the current subtask. One thread per bucket. If the bucket has
-// unprocessed points, the thread:
-//   1. Reads the current running sum P = running_x/y[bucket_global].
-//   2. Reads the next point Q = new_point_x[val_idx[vi_offset + cursor]].
-//      (Only Q.x is needed here for the delta computation; Q.y is
-//      re-fetched by apply_scatter using the same indirection.)
-//   3. Computes delta = Q.x - P.x.
-//   4. Atomically reserves a slot in the pair pool, writes
-//      (bucket_global, q_cursor) into pair_target_meta, writes delta
-//      into pair_delta, increments bucket_cursor.
+// Cross-subtask parallel dispatch: ONE dispatch per round covering ALL
+// subtasks. Geometry: (ceil(num_columns / wg_size), 1, num_subtasks).
+// Each subtask is a Z workgroup-row; one thread per (subtask, bucket)
+// pair. The previous design ran a sequential t-loop on the host, paying
+// ~30-50 µs/launch × T × MAX_ROUNDS × 3 stages ≈ 50-80 ms of pure CPU
+// dispatch overhead at T=16, MAX_ROUNDS=32. Going parallel collapses
+// that to MAX_ROUNDS × 3 ≈ 96 launches.
 //
-// Indirect-lookup design: pair_target_meta carries (bucket_global,
-// q_cursor) so apply_scatter can re-fetch P, Q, and write the result
-// without storing the actual point coordinates in the pair pool. This
-// keeps the kernel within WebGPU's 8-storage-buffer-per-stage baseline
-// (8 storage + 1 uniform here).
-//
-// Skipping rules:
-//   - cursor >= row_end : bucket has no more points, skip.
-//   - delta == 0 (P.x == Q.x affinely) : COLLISION. Currently skipped
-//     silently, leaving the bucket "stuck" until a follow-up fallback
-//     kernel handles it. For SRS-backed bases collision probability is
-//     ~2^-256, so first-cut treats this as unreachable.
+// Per-subtask pair pool: each subtask owns a slot range of length
+// num_columns inside the shared pool. pair_counter is now T atomics
+// (one per subtask) instead of one global. apply_scatter mirrors this
+// layout.
 
 @group(0) @binding(0)
 var<storage, read> row_ptr: array<u32>;
@@ -51,13 +39,15 @@ var<storage, read_write> pair_delta: array<BigInt>;
 // in storage buffers. The on-disk byte layout is identical.
 @group(0) @binding(6)
 var<storage, read_write> pair_target_meta: array<u32>;
+// One atomic counter per subtask. pair_counter[subtask_idx] gives the
+// number of active pairs scheduled for that subtask in this round.
 @group(0) @binding(7)
 var<storage, read_write> pair_counter: array<atomic<u32>>;
 
-// params[0] = num_columns      (per-subtask iteration limit)
-// params[1] = subtask_idx      (which subtask we're processing)
-// params[2] = num_columns      (for offset arithmetic)
-// params[3] = input_size       (for vi_offset arithmetic)
+// params[0] = num_columns
+// params[1] = input_size
+// params[2] = unused
+// params[3] = unused
 @group(0) @binding(8)
 var<uniform> params: vec4<u32>;
 
@@ -65,14 +55,12 @@ var<uniform> params: vec4<u32>;
 @workgroup_size({{ workgroup_size }})
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let bucket_local = global_id.x;
-    let num_buckets = params[0];
-    if (bucket_local >= num_buckets) {
+    let subtask_idx = global_id.z;
+    let num_columns = params[0];
+    let input_size = params[1];
+    if (bucket_local >= num_columns) {
         return;
     }
-
-    let subtask_idx = params[1];
-    let num_columns = params[2];
-    let input_size = params[3];
 
     let bucket_global = subtask_idx * num_columns + bucket_local;
     let rp_offset = subtask_idx * (num_columns + 1u);
@@ -102,18 +90,17 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
     if (!nonzero) {
         // Collision (delta == 0). Skip silently — caller assumes SRS
-        // inputs where this is statistically impossible. Bucket is
-        // left "stuck" (cursor not advanced) for a future fallback
-        // kernel to handle.
+        // inputs where this is statistically impossible.
         return;
     }
 
-    // Reserve a pair slot atomically.
-    let slot = atomicAdd(&pair_counter[0], 1u);
+    // Reserve a pair slot atomically within this subtask's pool slice.
+    let slot_local = atomicAdd(&pair_counter[subtask_idx], 1u);
+    let slot_global = subtask_idx * num_columns + slot_local;
 
-    pair_delta[slot] = delta;
-    pair_target_meta[2u * slot] = bucket_global;
-    pair_target_meta[2u * slot + 1u] = cursor;
+    pair_delta[slot_global] = delta;
+    pair_target_meta[2u * slot_global] = bucket_global;
+    pair_target_meta[2u * slot_global + 1u] = cursor;
     bucket_cursor[bucket_global] = cursor + 1u;
 
     {{{ recompile }}}

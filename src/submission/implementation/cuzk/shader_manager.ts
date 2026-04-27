@@ -19,11 +19,15 @@ import smvp_bn254_shader from "../wgsl/cuzk/smvp_bn254.template.wgsl";
 import bpr_bls12_377_shader from "../wgsl/cuzk/bpr_bls12_377.template.wgsl";
 import bpr_bn254_shader from "../wgsl/cuzk/bpr_bn254.template.wgsl";
 import batch_inverse_shader from "../wgsl/cuzk/batch_inverse.template.wgsl";
+import batch_inverse_parallel_shader from "../wgsl/cuzk/batch_inverse_parallel.template.wgsl";
 import batch_affine_apply_shader from "../wgsl/cuzk/batch_affine_apply.template.wgsl";
 import batch_affine_apply_scatter_shader from "../wgsl/cuzk/batch_affine_apply_scatter.template.wgsl";
 import batch_affine_init_shader from "../wgsl/cuzk/batch_affine_init.template.wgsl";
 import batch_affine_schedule_shader from "../wgsl/cuzk/batch_affine_schedule.template.wgsl";
 import batch_affine_finalize_shader from "../wgsl/cuzk/batch_affine_finalize.template.wgsl";
+import batch_affine_finalize_collect_shader from "../wgsl/cuzk/batch_affine_finalize_collect.template.wgsl";
+import batch_affine_finalize_apply_shader from "../wgsl/cuzk/batch_affine_finalize_apply.template.wgsl";
+import horner_reduce_bn254_shader from "../wgsl/cuzk/horner_reduce_bn254.template.wgsl";
 import fr_pow_funcs from "../wgsl/field/fr_pow.template.wgsl";
 import {
   compute_misc_params,
@@ -383,6 +387,34 @@ export class ShaderManager {
     );
   }
 
+  // Parallel Montgomery batch-inverse. Two-level scan in a single
+  // workgroup of 64 threads. Replaces `gen_batch_inverse_shader` for
+  // the SMVP batch-affine pipeline. Same bind-group layout (inputs,
+  // prefix scratch, outputs, atomic count_buf) so the orchestrator
+  // can swap the pipeline in without changing buffer wiring.
+  public gen_batch_inverse_parallel_shader(): string {
+    return mustache.render(
+      batch_inverse_parallel_shader,
+      {
+        word_size: this.word_size,
+        num_words: this.num_words,
+        n0: this.n0,
+        p_limbs: this.p_limbs,
+        r_limbs: this.r_limbs,
+        mask: this.mask,
+        two_pow_word_size: this.two_pow_word_size,
+        recompile: this.recompile,
+      },
+      {
+        structs,
+        bigint_funcs,
+        montgomery_product_funcs,
+        field_funcs,
+        fr_pow_funcs,
+      },
+    );
+  }
+
   // Init kernel for the batch-affine SMVP pipeline. One thread per
   // bucket. Seeds running_x/y from val_idx[row_begin] for non-empty
   // buckets, sets bucket_active[bucket] = 1 for those, sets cursor
@@ -498,6 +530,71 @@ export class ShaderManager {
     );
   }
 
+  // Pass A of the two-pass finalize: resolves p1/p2 per bucket index,
+  // writes bucket directly for cases 1-3 (identity / one side only),
+  // and writes the affine delta for case 4 (both active) into a shared
+  // pool. The downstream parallel batch_inverse fills inv_delta; Pass B
+  // (apply) consumes it.
+  public gen_batch_affine_finalize_collect_shader(
+    workgroup_size: number,
+    num_csr_cols: number,
+  ): string {
+    return mustache.render(
+      batch_affine_finalize_collect_shader,
+      {
+        workgroup_size,
+        num_columns: num_csr_cols,
+        half_num_columns: num_csr_cols / 2,
+        word_size: this.word_size,
+        num_words: this.num_words,
+        n0: this.n0,
+        p_limbs: this.p_limbs,
+        r_limbs: this.r_limbs,
+        mask: this.mask,
+        two_pow_word_size: this.two_pow_word_size,
+        recompile: this.recompile,
+      },
+      {
+        structs,
+        bigint_funcs,
+        montgomery_product_funcs,
+        field_funcs,
+      },
+    );
+  }
+
+  // Pass B of the two-pass finalize: re-resolves p1/p2, ignores the
+  // already-written cases 1-3, and uses inv_delta to compute the affine
+  // sum for case 4. Writes the same (X, Y, R) layout the legacy
+  // monolithic finalize wrote, so downstream BPR is unaffected.
+  public gen_batch_affine_finalize_apply_shader(
+    workgroup_size: number,
+    num_csr_cols: number,
+  ): string {
+    return mustache.render(
+      batch_affine_finalize_apply_shader,
+      {
+        workgroup_size,
+        num_columns: num_csr_cols,
+        half_num_columns: num_csr_cols / 2,
+        word_size: this.word_size,
+        num_words: this.num_words,
+        n0: this.n0,
+        p_limbs: this.p_limbs,
+        r_limbs: this.r_limbs,
+        mask: this.mask,
+        two_pow_word_size: this.two_pow_word_size,
+        recompile: this.recompile,
+      },
+      {
+        structs,
+        bigint_funcs,
+        montgomery_product_funcs,
+        field_funcs,
+      },
+    );
+  }
+
   // Parallel "apply" kernel for the batch-affine pipeline. Consumes
   // N point pairs (P_i, Q_i) plus N pre-computed inverse-deltas
   // (1 / (Q_i.x - P_i.x)) and emits the N affine sums in parallel —
@@ -529,11 +626,36 @@ export class ShaderManager {
     );
   }
 
-  public gen_bpr_shader(workgroup_size: number, capture_debug = false) {
+  public gen_bpr_shader(
+    workgroup_size: number,
+    capture_debug = false,
+    assume_affine_buckets = false,
+    mixed_safe_buckets = false,
+  ) {
     // BN254 BPR is a fork of the BLS12-377 one. The BN254 fork uses
     // short-Weierstrass Jacobian with an inline add-2007-bl in stage_2 and
     // calls add_points_no_collision inside double_and_add. BLS12-377 stays
     // on projective with the function-call add_points path.
+    //
+    // Three stage_1 inner-loop modes (mutually exclusive):
+    //
+    //   assume_affine_buckets (fastest, riskiest):
+    //     mixed-add + no-collision throughout. Saves ~25 ms but the
+    //     previous attempt crashed Dawn/Tint twice. Algorithm is
+    //     CPU-validated (see bpr_assume_affine_sim.test.ts).
+    //
+    //   mixed_safe_buckets (middle ground, safe):
+    //     mixed-add for the m update, full safe add_points for g.
+    //     Saves ~8 ms with no collision-bypass-on-g risk. Recommended
+    //     starting point for the user's first re-bench.
+    //
+    //   neither (legacy):
+    //     full add_points for both m and g updates. Slowest but
+    //     identical to the original BLS12-377 path.
+    //
+    // Both optimised modes require non-identity buckets to have Z = R
+    // (Montgomery 1) — true for batch-affine SMVP output. Legacy SMVP
+    // writes general Jacobian Z's and must use the legacy path.
     const bpr_shader =
       this.curveConfig.id === "bn254"
         ? bpr_bn254_shader
@@ -552,6 +674,8 @@ export class ShaderManager {
         workgroup_size,
         recompile: this.recompile,
         capture_debug,
+        assume_affine_buckets,
+        mixed_safe_buckets,
       },
       {
         structs,
@@ -562,5 +686,41 @@ export class ShaderManager {
       },
     );
     return shaderCode;
+  }
+
+  // GPU-side Horner reduction kernel. Replaces the CPU loop that
+  // subtask-reduces and Horner-combines BPR's per-thread partial sums.
+  // Single workgroup of `num_subtasks` threads; each thread sums its
+  // subtask's `b_workgroup_size` slice serially, then thread 0 walks the
+  // Horner chain (chunk_size doublings + 1 add per step). Output is one
+  // Jacobian point in result_x/y/z[0]; CPU reads back ~240 bytes total.
+  public gen_horner_reduce_shader(
+    num_subtasks: number,
+    b_workgroup_size: number,
+    chunk_size: number,
+  ): string {
+    return mustache.render(
+      horner_reduce_bn254_shader,
+      {
+        num_subtasks,
+        b_workgroup_size,
+        chunk_size,
+        word_size: this.word_size,
+        num_words: this.num_words,
+        n0: this.n0,
+        p_limbs: this.p_limbs,
+        r_limbs: this.r_limbs,
+        mask: this.mask,
+        two_pow_word_size: this.two_pow_word_size,
+        recompile: this.recompile,
+      },
+      {
+        structs,
+        bigint_funcs,
+        montgomery_product_funcs,
+        field_funcs,
+        ec_funcs: this.ec_funcs_for_curve(),
+      },
+    );
   }
 }

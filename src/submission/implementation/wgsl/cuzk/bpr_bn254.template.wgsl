@@ -145,20 +145,174 @@ fn stage_1(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var m = load_bucket_sum(idx);
     var g = m;
 
-    // KEEP add_points (with collision fallback) here. The earlier
-    // attempt to swap to add_points_no_collision was incorrect: in the
-    // first iteration, if b is the identity (empty bucket — Poisson(1)
-    // at N=2^16 gives ~37 % empty), then m_new = m_old (early-exit on
-    // p2=identity), and the very next line `g = add(g_old, m_new)`
-    // operates on g_old == m_initial == m_old == m_new — i.e. on TWO
-    // EQUAL points. The correct result is 2*g (doubling), which
-    // add_points's collision branch handles. add_points_no_collision
-    // would silently return (0, 0, 0) and corrupt the bucket reduction.
+{{#assume_affine_buckets}}
+    // Optimised path for batch-affine SMVP output where every input
+    // bucket is either Z = R (affine packaged into Jacobian) or Z = 0
+    // (identity). Main win: `m += b` uses add_points_mixed (7M+4S)
+    // instead of full add_points (11M+5S) because b is always affine.
     //
-    // The collision case is statistically frequent here (not the SRS-
-    // discrete-log accident the SMVP path enjoys), so the cheap
-    // bigint_eq tax is mandatory. Diagnostic from a wrong-output run
-    // confirmed this — reverting fixed cold path correctness.
+    // Two flags track state to avoid add_no_collision on equal points:
+    //
+    //   m_is_zero  — m is currently identity (Z = 0). When true,
+    //                g is also identity (they start equal and both become
+    //                non-identity together). Assignment replaces mixed-add
+    //                so the formula never receives Z1 = 0.
+    //
+    //   m_eq_g     — m == g and both are non-identity. Arises after:
+    //                  • m_initial = identity, b0 non-identity → m = g = b0
+    //                  • m and g first become non-identity in the same step
+    //                The next g update must use double_point(m) instead of
+    //                add_no_collision to avoid the same-point trap.
+    //                Cleared whenever m changes (b non-identity) or a
+    //                double_point is executed.
+
+    var m_is_zero: bool = is_zero(m.z);
+    var m_eq_g: bool = false;
+
+    // Iter 0:
+    if (buckets_per_thread > 1u) {
+        let idx0 = (num_threads_per_subtask - (thread_id % num_threads_per_subtask)) *
+                   buckets_per_thread - 1u;
+        let b0 = load_bucket_sum(offset + idx0);
+        if (is_zero(b0.z)) {
+            // b0 = identity: m unchanged; g doubles when m non-identity.
+            if (!m_is_zero) {
+                g = double_point(m);
+            }
+            // If m_is_zero: both stay identity, nothing to do.
+        } else if (m_is_zero) {
+            // m = identity, b0 non-identity: assign (mixed-add is wrong for Z1=0).
+            m = b0; g = b0; m_is_zero = false; m_eq_g = true;
+        } else {
+            // Both non-identity. g_before = m_initial, new_m = m_initial + b0.
+            // g_before != new_m since b0 non-identity: add_no_collision is safe.
+            m = add_points_mixed_no_collision(m, b0);
+            g = add_points_no_collision(g, m);
+            // m_eq_g stays false: g = 2*m_initial + b0, m = m_initial + b0, differ.
+        }
+    }
+
+    // Iter 1+: m_is_zero and m_eq_g guide safe accumulation.
+    for (var i = 1u; i < buckets_per_thread - 1u; i++) {
+        let idx_i = (num_threads_per_subtask - (thread_id % num_threads_per_subtask)) *
+                    buckets_per_thread - 1u - i;
+        let b = load_bucket_sum(offset + idx_i);
+
+        if (is_zero(b.z)) {
+            // m unchanged.
+            if (m_is_zero) {
+                // m and g both identity: g += identity = g, nothing to do.
+            } else if (m_eq_g) {
+                // g == m: g += m would call add_no_collision on equal points.
+                // Use double_point directly.
+                g = double_point(m);
+                m_eq_g = false;
+            } else {
+                g = add_points_no_collision(g, m);
+            }
+        } else {
+            // b non-identity.
+            if (m_is_zero) {
+                // m and g are both identity (m_is_zero ↔ g_is_zero).
+                // mixed-add with Z1=0 gives wrong result; just assign.
+                m = b; g = b; m_is_zero = false; m_eq_g = true;
+            } else {
+                m = add_points_mixed_no_collision(m, b);
+                // If m_eq_g: old_g == old_m, new_m = old_m + b ≠ old_g (b ≠ identity).
+                // add_no_collision is safe whether or not m_eq_g was set.
+                g = add_points_no_collision(g, m);
+                m_eq_g = false;
+            }
+        }
+    }
+{{/assume_affine_buckets}}
+{{^assume_affine_buckets}}
+{{#mixed_safe_buckets}}
+    // Inline mixed-add for the m update. Mirrors stage_2's inline
+    // add-2007-bl pattern: the function-call form
+    // (add_points_mixed_no_collision) drops Z at this BPR call site
+    // due to the same Dawn/Metal codegen quirk that bit add_points'
+    // constructor return. Inlining sidesteps the function-return
+    // mechanism and writes m.x/y/z directly.
+    //
+    // Z3 is computed IMMEDIATELY after H (stage_2 trick) to keep H's
+    // live range short and prevent Tint from reusing its register for
+    // a later local in the formula body.
+    //
+    // Caller guarantees: non-identity bucket Z = R (Montgomery 1).
+    // Identity bucket → outer `if (!is_zero(b.z))` skips the m update.
+    for (var i = 0u; i < buckets_per_thread - 1u; i++) {
+        let idx = (num_threads_per_subtask - (thread_id % num_threads_per_subtask)) *
+                  buckets_per_thread - 1u - i;
+        let bi = offset + idx;
+        let b = load_bucket_sum(bi);
+
+        if (!is_zero(b.z)) {
+            if (is_zero(m.z)) {
+                // m = identity: copy b's affine coords, Z = mont_one.
+                // Local block scope keeps `r` separate from the
+                // formula's `r_local` used in the else-branch.
+                var r: BigInt;
+{{{ r_limbs }}}
+                m.x = b.x;
+                m.y = b.y;
+                m.z = r;
+            } else {
+                // Mixed-add formula (Z2 = 1 assumed). Writes to m.x/y/z directly.
+                var X1: BigInt = m.x; var Y1: BigInt = m.y; var Z1: BigInt = m.z;
+                var X2: BigInt = b.x; var Y2: BigInt = b.y;
+
+                var Z1Z1 = montgomery_product(&Z1, &Z1);
+                var U2 = montgomery_product(&X2, &Z1Z1);
+                var Y2Z1 = montgomery_product(&Y2, &Z1);
+                var S2 = montgomery_product(&Y2Z1, &Z1Z1);
+
+                var H = fr_sub(&U2, &X1);
+                var HH = montgomery_product(&H, &H);
+
+                // Z3 right after H — stage_2 trick to keep H live.
+                var ZpH = fr_add(&Z1, &H);
+                var ZpH_sq = montgomery_product(&ZpH, &ZpH);
+                var Z3_local = fr_sub(&ZpH_sq, &Z1Z1);
+                Z3_local = fr_sub(&Z3_local, &HH);
+
+                // I = 4*HH
+                var I = fr_add(&HH, &HH);
+                I = fr_add(&I, &I);
+
+                var J = montgomery_product(&H, &I);
+
+                var S2mY1 = fr_sub(&S2, &Y1);
+                var r_local = fr_add(&S2mY1, &S2mY1);
+
+                var V = montgomery_product(&X1, &I);
+
+                var r_sq = montgomery_product(&r_local, &r_local);
+                var twoV = fr_add(&V, &V);
+                var X3_local = fr_sub(&r_sq, &J);
+                X3_local = fr_sub(&X3_local, &twoV);
+
+                var VmX3 = fr_sub(&V, &X3_local);
+                var rVX = montgomery_product(&r_local, &VmX3);
+                var Y1J = montgomery_product(&Y1, &J);
+                var twoY1J = fr_add(&Y1J, &Y1J);
+                var Y3_local = fr_sub(&rVX, &twoY1J);
+
+                m.x = X3_local;
+                m.y = Y3_local;
+                m.z = Z3_local;
+            }
+        }
+        // g += m — full safe add (collision + identity handling).
+        g = add_points(g, m);
+    }
+{{/mixed_safe_buckets}}
+{{^mixed_safe_buckets}}
+    // Legacy path: bucket Z is general Jacobian (e.g. legacy SMVP
+    // output). Must use add_points (with collision fallback) — the
+    // BPR running-sum pattern produces g == m whenever an identity
+    // bucket follows a non-identity one in iter 0; add_points_no_collision
+    // would silently return (0, 0, 0) and corrupt the reduction.
     for (var i = 0u; i < buckets_per_thread - 1u; i ++) {
         let idx = (num_threads_per_subtask - (thread_id % num_threads_per_subtask)) *
                   buckets_per_thread - 1u - i;
@@ -167,6 +321,8 @@ fn stage_1(@builtin(global_invocation_id) global_id: vec3<u32>) {
         m = add_points(m, b);
         g = add_points(g, m);
     }
+{{/mixed_safe_buckets}}
+{{/assume_affine_buckets}}
 
     bucket_sum_x[idx] = m.x;
     bucket_sum_y[idx] = m.y;

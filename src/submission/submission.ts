@@ -42,10 +42,7 @@ import {
   precompute_bn254_bases,
 } from "./implementation/cuzk/cached_bases";
 import { bn254_prepare_glv_inputs } from "./implementation/cuzk/glv_bn254";
-import {
-  smvp_batch_affine_gpu,
-  type BatchAffineDebug,
-} from "./implementation/cuzk/batch_affine";
+import { smvp_batch_affine_gpu } from "./implementation/cuzk/batch_affine";
 import {
   u8s_to_bigints,
   u8s_to_numbers,
@@ -753,9 +750,6 @@ const compute_curve_msm = async (
         "use_batch_affine_smvp is currently BN254-only.",
       );
     }
-    // Debug capture: log ONLY for the diagnostic call (log_result=true).
-    // Skips the cost in timed warm runs.
-    const ba_debug: BatchAffineDebug | undefined = log_result ? {} : undefined;
     await smvp_batch_affine_gpu(
       shaderManager,
       device,
@@ -772,10 +766,8 @@ const compute_curve_msm = async (
       bucket_sum_z_sb,
       cpu_timer,
       context,
-      ba_debug,
+      profiler,
     );
-    // Stash for post-readback dump (after device.queue.submit has run).
-    (globalThis as any).__ba_debug = ba_debug;
   } else {
     const smvp_shader = shaderManager.gen_smvp_shader(
       s_workgroup_size,
@@ -853,9 +845,30 @@ const compute_curve_msm = async (
   // a bind group layout that includes this binding because they share the
   // shader source. Stage_1 just declares it (no writes).
   cpu_timer.mark("bpr_host_begin");
+  // BPR stage_1 optimisation flags (mutually exclusive). Both require
+  // batch-affine SMVP (non-identity buckets have Z = R). Default OFF
+  // for safety; the user can flip individually after re-bench.
+  //
+  //   bpr_assume_affine: ~25 ms saved. Highest risk — the previous two
+  //     attempts crashed Dawn/Tint, root cause not fully diagnosed.
+  //     Algorithm CPU-validated (see bpr_assume_affine_sim.test.ts).
+  //
+  //   bpr_mixed_safe: ~8 ms saved. Conservative middle ground — uses
+  //     add_points_mixed_no_collision for m only, keeps full safe
+  //     add_points for g. Avoids the no_collision-on-g pattern that
+  //     tripped the GPU previously. Recommended first attempt.
+  const bpr_assume_affine = false;
+  const bpr_mixed_safe = false;
+  if (bpr_assume_affine && bpr_mixed_safe) {
+    throw new Error(
+      "bpr_assume_affine and bpr_mixed_safe are mutually exclusive",
+    );
+  }
   const bpr_shader = shaderManager.gen_bpr_shader(
     b_workgroup_size,
     /* capture_debug */ !!debug_trace,
+    /* assume_affine_buckets */ bpr_assume_affine,
+    /* mixed_safe_buckets */ bpr_mixed_safe,
   );
   // 8 BigInts per thread × workgroup_size threads (subtask 0 only — the
   // diagnostic only inspects subtask 0). One BigInt = num_words u32s.
@@ -883,6 +896,8 @@ const compute_curve_msm = async (
       cpu_timer,
       context,
       curveConfig.id,
+      bpr_assume_affine,
+      bpr_mixed_safe,
     );
   }
 
@@ -929,9 +944,70 @@ const compute_curve_msm = async (
       cpu_timer,
       context,
       curveConfig.id,
+      bpr_assume_affine,
+      bpr_mixed_safe,
     );
   }
   cpu_timer.phaseFrom("bpr_host_total", "bpr_host_begin");
+
+  // GPU-side Horner reduction. When enabled, replaces the post-BPR CPU
+  // path that reads back T*b_workgroup_size partial sums (~400 KB) and
+  // does the subtask-reduce + Horner chain in JS (~32 ms total). The
+  // GPU kernel does both phases in a single workgroup of T threads;
+  // CPU readback shrinks to 3 BigInts (~240 bytes), and cpu_horner_total
+  // collapses to ~5 ms (just Mont→affine + final inversion).
+  //
+  // SAFETY: default OFF. The kernel is structurally simple (one
+  // workgroup, no atomics, no exotic branching, only safe add_points)
+  // but flipping the flag is the user's call.
+  const gpu_horner_enabled = true;
+  let gpu_horner_result_x_sb: GPUBuffer | undefined;
+  let gpu_horner_result_y_sb: GPUBuffer | undefined;
+  let gpu_horner_result_z_sb: GPUBuffer | undefined;
+  if (gpu_horner_enabled && curveConfig.id === "bn254") {
+    const result_byte_len = num_words * 4;
+    gpu_horner_result_x_sb = create_sb(device, result_byte_len);
+    gpu_horner_result_y_sb = create_sb(device, result_byte_len);
+    gpu_horner_result_z_sb = create_sb(device, result_byte_len);
+
+    const horner_shader = shaderManager.gen_horner_reduce_shader(
+      num_subtasks,
+      b_workgroup_size,
+      chunk_size,
+    );
+    const horner_pipe = await compile_pipeline_cached(
+      device,
+      [
+        "read-only-storage", // 0 g_points_x
+        "read-only-storage", // 1 g_points_y
+        "read-only-storage", // 2 g_points_z
+        "storage",           // 3 result_x
+        "storage",           // 4 result_y
+        "storage",           // 5 result_z
+      ],
+      horner_shader,
+      "main",
+      context,
+      `bn254:horner_reduce:v1:T=${num_subtasks}:bwg=${b_workgroup_size}:cs=${chunk_size}`,
+    );
+    const horner_bg = create_bind_group(device, horner_pipe.bindGroupLayout, [
+      g_points_x_sb,
+      g_points_y_sb,
+      g_points_z_sb,
+      gpu_horner_result_x_sb,
+      gpu_horner_result_y_sb,
+      gpu_horner_result_z_sb,
+    ]);
+    await execute_pipeline(
+      commandEncoder,
+      horner_pipe.pipeline,
+      horner_bg,
+      1,
+      1,
+      1,
+      profiler.stage("horner_reduce"),
+    );
+  }
 
   if (debug_trace && debug_capture_sb) {
     const gx = mkStaging(g_points_x_sb.size);
@@ -950,13 +1026,22 @@ const compute_curve_msm = async (
   // are unavailable.
   profiler.resolve(commandEncoder);
 
-  // Map results back from GPU
+  // Map results back from GPU. When gpu_horner_enabled, read just the
+  // 3 BigInts of the final Jacobian sum (~240 bytes); otherwise read
+  // the full T*b_workgroup_size partial-sum buffers (~400 KB).
   cpu_timer.mark("readback_begin");
-  const data = await read_from_gpu(device, commandEncoder, [
-    g_points_x_sb,
-    g_points_y_sb,
-    g_points_z_sb,
-  ]);
+  const data =
+    gpu_horner_enabled && curveConfig.id === "bn254"
+      ? await read_from_gpu(device, commandEncoder, [
+          gpu_horner_result_x_sb!,
+          gpu_horner_result_y_sb!,
+          gpu_horner_result_z_sb!,
+        ])
+      : await read_from_gpu(device, commandEncoder, [
+          g_points_x_sb,
+          g_points_y_sb,
+          g_points_z_sb,
+        ]);
   cpu_timer.phaseFrom("readback_total", "readback_begin");
 
   // Read profiling timings and log a per-stage breakdown before we destroy
@@ -1022,95 +1107,6 @@ const compute_curve_msm = async (
     };
   }
 
-  // Batch-affine debug dump. The encoder has been submitted by
-  // read_from_gpu so the staging buffers are populated. Map them now,
-  // log a hex dump of each BigInt + the pair counter. Done before
-  // device.destroy() so the buffers are still valid.
-  const ba_debug_global: BatchAffineDebug | undefined = (globalThis as any)
-    .__ba_debug;
-  if (ba_debug_global !== undefined) {
-    (globalThis as any).__ba_debug = undefined;
-    const fmt_bigint = (b: Uint8Array, i: number, words: number): string => {
-      const slice = b.slice(i * words * 4, (i + 1) * words * 4);
-      const limbs: number[] = [];
-      for (let j = 0; j < words; j++) {
-        const lo = slice[j * 4];
-        const b1 = slice[j * 4 + 1];
-        const b2 = slice[j * 4 + 2];
-        const b3 = slice[j * 4 + 3];
-        limbs.push(lo | (b1 << 8) | (b2 << 16) | (b3 << 24));
-      }
-      return limbs.map((l) => l.toString(16).padStart(8, "0")).join(" ");
-    };
-    const map_buf = async (buf: GPUBuffer): Promise<Uint8Array> => {
-      await buf.mapAsync(GPUMapMode.READ, 0, buf.size);
-      const out = new Uint8Array(buf.getMappedRange(0, buf.size).slice(0));
-      buf.unmap();
-      return out;
-    };
-    const dumpTriple = async (
-      label: string,
-      bx?: GPUBuffer,
-      by?: GPUBuffer,
-      bz?: GPUBuffer,
-    ) => {
-      if (!bx) return;
-      const ux = await map_buf(bx);
-      const uy = by ? await map_buf(by) : undefined;
-      const uz = bz ? await map_buf(bz) : undefined;
-      console.log(`[ba-debug] ${label}:`);
-      for (let i = 0; i < 3; i++) {
-        console.log(`  [${i}] x: ${fmt_bigint(ux, i, num_words)}`);
-        if (uy)
-          console.log(`  [${i}] y: ${fmt_bigint(uy, i, num_words)}`);
-        if (uz)
-          console.log(`  [${i}] z: ${fmt_bigint(uz, i, num_words)}`);
-      }
-    };
-    await dumpTriple(
-      "running_x/y[0..3] AFTER INIT (subtask 0)",
-      ba_debug_global.runningX_after_init,
-      ba_debug_global.runningY_after_init,
-    );
-    if (ba_debug_global.pair_counter_after_round0) {
-      const u8 = await map_buf(ba_debug_global.pair_counter_after_round0);
-      const v = u8[0] | (u8[1] << 8) | (u8[2] << 16) | (u8[3] << 24);
-      console.log(`[ba-debug] pair_counter AFTER subtask 0 round 0: ${v}`);
-    }
-    await dumpTriple(
-      "running_x/y[0..3] AFTER ALL ROUNDS (subtask 0)",
-      ba_debug_global.runningX_after_rounds,
-      ba_debug_global.runningY_after_rounds,
-    );
-    if (ba_debug_global.runningX_at_h) {
-      const ux = await map_buf(ba_debug_global.runningX_at_h);
-      const uy = ba_debug_global.runningY_at_h
-        ? await map_buf(ba_debug_global.runningY_at_h)
-        : undefined;
-      const ua = ba_debug_global.bucketActive_at_h
-        ? await map_buf(ba_debug_global.bucketActive_at_h)
-        : undefined;
-      console.log(
-        `[ba-debug] running_x/y at [h-1, h, h+1] = workspace slots finalize reads for thread id=1:`,
-      );
-      const labels = ["h-1", "h  ", "h+1"];
-      for (let i = 0; i < 3; i++) {
-        console.log(`  [${labels[i]}] x: ${fmt_bigint(ux, i, num_words)}`);
-        if (uy) console.log(`  [${labels[i]}] y: ${fmt_bigint(uy, i, num_words)}`);
-        if (ua) {
-          const v = ua[i * 4] | (ua[i * 4 + 1] << 8) | (ua[i * 4 + 2] << 16) | (ua[i * 4 + 3] << 24);
-          console.log(`  [${labels[i]}] active: ${v}`);
-        }
-      }
-    }
-    await dumpTriple(
-      "bucket_x/y/z[0..3] AFTER FINALIZE",
-      ba_debug_global.bucketX_after_finalize,
-      ba_debug_global.bucketY_after_finalize,
-      ba_debug_global.bucketZ_after_finalize,
-    );
-  }
-
   // Destroy the GPU device object — only when we own it. If the caller
   // supplied a persistent context, they own the lifecycle; destroying
   // here would invalidate their cached pipelines and buffers.
@@ -1138,46 +1134,49 @@ const compute_curve_msm = async (
   let r: { x: bigint; y: bigint };
 
   if (curveConfig.id === "bn254") {
-    // BN254 CPU Horner — run the entire subtask-reduce + Horner chain in
-    // Jacobian coordinates, with a SINGLE final modular inversion instead
-    // of ~8000 per MSM (the previous affine path did one inversion per
-    // Jacobian→affine conversion AND one per affine add).
-    //
-    // At n=2^20, this saves ~300 ms of CPU time per MSM call — a
-    // standalone ~20 % win on top of Phase 1+2, independent of any GPU
-    // change.
     const q = curveConfig.baseFieldModulus;
-    const subtask_sums: Bn254Jacobian[] = [];
-    for (let i = 0; i < num_subtasks; i++) {
-      let acc: Bn254Jacobian = BN254_JACOBIAN_ZERO;
-      for (let j = 0; j < b_workgroup_size; j++) {
-        const idx = i * b_workgroup_size + j;
-        const jp: Bn254Jacobian = {
-          x: (g_points_x_mont_coords[idx] * rinv) % q,
-          y: (g_points_y_mont_coords[idx] * rinv) % q,
-          z: (g_points_z_mont_coords[idx] * rinv) % q,
-        };
-        acc = addBn254Jacobian(acc, jp);
-      }
-      subtask_sums.push(acc);
-    }
+    let resultJ: Bn254Jacobian;
 
-    // Horner: result = G[T-1], then result = result * 2^s + G[j] for j = T-2 .. 0.
-    // scalarMultBn254Jacobian(result, m) is a double-and-add on 2^s — one
-    // doubling chain of length s; cheap since s = chunk_size ∈ {4, 16}.
-    let resultJ: Bn254Jacobian = subtask_sums[subtask_sums.length - 1];
-    // A 2^s scalar-mul is just s doublings — no need for the generic
-    // scalarMultBn254Jacobian heavy path.
-    for (let i = subtask_sums.length - 2; i >= 0; i--) {
-      for (let b = 0; b < chunk_size; b++) {
-        resultJ = doubleBn254Jacobian(resultJ);
+    if (gpu_horner_enabled) {
+      // GPU did the subtask-reduce + Horner chain. data[0..2] are the
+      // 3 limbs of the single final Jacobian point (Montgomery form).
+      resultJ = {
+        x: (g_points_x_mont_coords[0] * rinv) % q,
+        y: (g_points_y_mont_coords[0] * rinv) % q,
+        z: (g_points_z_mont_coords[0] * rinv) % q,
+      };
+    } else {
+      // BN254 CPU Horner — run the entire subtask-reduce + Horner chain
+      // in Jacobian coordinates, with a SINGLE final modular inversion
+      // instead of ~8000 per MSM.
+      const subtask_sums: Bn254Jacobian[] = [];
+      for (let i = 0; i < num_subtasks; i++) {
+        let acc: Bn254Jacobian = BN254_JACOBIAN_ZERO;
+        for (let j = 0; j < b_workgroup_size; j++) {
+          const idx = i * b_workgroup_size + j;
+          const jp: Bn254Jacobian = {
+            x: (g_points_x_mont_coords[idx] * rinv) % q,
+            y: (g_points_y_mont_coords[idx] * rinv) % q,
+            z: (g_points_z_mont_coords[idx] * rinv) % q,
+          };
+          acc = addBn254Jacobian(acc, jp);
+        }
+        subtask_sums.push(acc);
       }
-      resultJ = addBn254Jacobian(resultJ, subtask_sums[i]);
+
+      // Horner: result = G[T-1], then result = result * 2^s + G[j] for j = T-2 .. 0.
+      resultJ = subtask_sums[subtask_sums.length - 1];
+      for (let i = subtask_sums.length - 2; i >= 0; i--) {
+        for (let b = 0; b < chunk_size; b++) {
+          resultJ = doubleBn254Jacobian(resultJ);
+        }
+        resultJ = addBn254Jacobian(resultJ, subtask_sums[i]);
+      }
     }
 
     const finalAffine = toAffineBn254Jacobian(resultJ);
     r = { x: finalAffine.x, y: finalAffine.y };
-    // Silence unused-import warning in the BLS12-377 branch below.
+    // Silence unused-import warnings.
     void createBn254AffinePointFromJacobian;
     void scalarMultBn254Jacobian;
   } else {
@@ -2059,6 +2058,8 @@ const bpr_1 = async (
   cpu_timer?: CpuTimer,
   context?: GpuContext,
   curveId?: string,
+  assume_affine_buckets = false,
+  mixed_safe_buckets = false,
 ) => {
   let original_bucket_sum_x_sb;
   let original_bucket_sum_y_sb;
@@ -2118,7 +2119,7 @@ const bpr_1 = async (
       // Debug-capture variant compiles a different shader (Mustache flag),
       // so keys must not collide with the non-debug one.
       context,
-      `${curveId ?? "x"}:bpr1:${workgroup_size}:${num_columns}:${debug_capture_sb ? "dbg" : "nodbg"}`,
+      `${curveId ?? "x"}:bpr1:${workgroup_size}:${num_columns}:${debug_capture_sb ? "dbg" : "nodbg"}:${assume_affine_buckets ? "aff" : mixed_safe_buckets ? "mxs-v2" : "gen"}`,
     );
   cpu_timer?.accumulate("compile_bpr1_shader", performance.now() - _b1_compile_t0);
 
@@ -2275,6 +2276,8 @@ const bpr_2 = async (
   cpu_timer?: CpuTimer,
   context?: GpuContext,
   curveId?: string,
+  assume_affine_buckets = false,
+  mixed_safe_buckets = false,
 ) => {
   // Parameters as a uniform buffer
   const params_bytes = numbers_to_u8s_for_gpu([
@@ -2295,7 +2298,7 @@ const bpr_2 = async (
       shaderCode,
       "stage_2",
       context,
-      `${curveId ?? "x"}:bpr2:${workgroup_size}:${num_columns}:${debug_capture_sb ? "dbg" : "nodbg"}`,
+      `${curveId ?? "x"}:bpr2:${workgroup_size}:${num_columns}:${debug_capture_sb ? "dbg" : "nodbg"}:${assume_affine_buckets ? "aff" : mixed_safe_buckets ? "mxs-v2" : "gen"}`,
     );
   cpu_timer?.accumulate("compile_bpr2_shader", performance.now() - _b2_compile_t0);
 

@@ -143,14 +143,62 @@ export const create_bind_group = (
   return device.createBindGroup({ layout, entries });
 };
 
-// Asynchronously create a compute pipeline
+// Asynchronously create a compute pipeline.
+//
+// Surfaces WGSL compile errors via getCompilationInfo() before pipeline
+// creation. The default WebGPU error path collapses all compile failures
+// into a generic GPUPipelineError ("Invalid ShaderModule (unlabeled) is
+// invalid due to a previous error") with no line number — useless for
+// debugging. By awaiting compilationInfo first we can console.log the
+// real error message + line/col, then throw a descriptive error so
+// callers can react.
+//
+// On Dawn/Metal in particular, certain compile failures have been
+// observed to put the device into a wedged state where subsequent
+// dispatches silently no-op (or, in pathological cases, hang the GPU
+// driver hard enough to take the browser tab — and on integrated
+// laptops, the OS — down with it). Catching the error early and
+// throwing keeps the failure observable in DevTools instead of being
+// hidden behind a hard crash.
 export const create_compute_pipeline = async (
   device: GPUDevice,
   bindGroupLayouts: GPUBindGroupLayout[],
   code: string,
   entryPoint: string,
+  cacheKey?: string,
 ) => {
   const m = device.createShaderModule({ code });
+
+  // Best-effort: not all browsers / drivers populate getCompilationInfo()
+  // before pipeline creation, but where they do (Chrome stable on Dawn)
+  // this gives us a clean error surface.
+  try {
+    const info = await m.getCompilationInfo();
+    let hasError = false;
+    for (const msg of info.messages) {
+      const tag = `[shader ${cacheKey ?? entryPoint}]`;
+      const where = `line ${msg.lineNum}, col ${msg.linePos}`;
+      const line = `${tag} ${msg.type}: ${msg.message} (${where})`;
+      if (msg.type === "error") {
+        console.error(line);
+        hasError = true;
+      } else {
+        console.warn(line);
+      }
+    }
+    if (hasError) {
+      throw new Error(
+        `WGSL compile failed for ${cacheKey ?? entryPoint} — see DevTools console for line numbers`,
+      );
+    }
+  } catch (e) {
+    // Re-throw our own descriptive error; let other errors fall through
+    // to the original pipeline-creation path so we don't break browsers
+    // where getCompilationInfo() isn't implemented.
+    if (e instanceof Error && e.message.startsWith("WGSL compile failed")) {
+      throw e;
+    }
+  }
 
   // It's recommended to use createComputePipelineAsync instead of
   // createComputePipeline to prevent stalls:

@@ -5,6 +5,10 @@
 
 // Apply + scatter kernel for the batch-affine SMVP pipeline.
 //
+// Cross-subtask parallel dispatch: ONE dispatch per round covering ALL
+// subtasks. Geometry: (apply_x_groups, 1, num_subtasks). Each subtask
+// is a Z workgroup-row; one thread per (subtask, pair_slot) pair.
+//
 // Indirect-lookup design: instead of carrying P / Q coordinates in
 // dedicated pair-pool buffers, we re-fetch them via the (bucket_global,
 // q_cursor) pair stored by the schedule kernel:
@@ -40,8 +44,10 @@ var<storage, read_write> running_y: array<BigInt>;
 var<storage, read> pair_target_meta: array<u32>;
 @group(0) @binding(6)
 var<storage, read> inv_deltas: array<BigInt>;
-// Bound as atomic-storage + atomicLoad — see batch_inverse for the
-// rationale (cross-shader visibility of atomicAdd writes).
+// Per-subtask atomic counters. count_buf[subtask_idx] gives the number
+// of active pairs the schedule kernel emitted for that subtask in this
+// round. Bound as atomic-storage so we can atomicLoad it (cross-shader
+// visibility of atomicAdd writes from the schedule kernel).
 @group(0) @binding(7)
 var<storage, read_write> count_buf: array<atomic<u32>>;
 
@@ -56,20 +62,20 @@ var<uniform> params: vec4<u32>;
 @workgroup_size({{ workgroup_size }})
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let i = global_id.x;
-    let n = atomicLoad(&count_buf[0]);
+    let subtask_idx = global_id.z;
+    let num_columns = params[0];
+    let input_size = params[1];
+
+    let n = atomicLoad(&count_buf[subtask_idx]);
     if (i >= n) {
         return;
     }
 
-    let num_columns = params[0];
-    let input_size = params[1];
+    let slot_global = subtask_idx * num_columns + i;
+    let bucket_global = pair_target_meta[2u * slot_global];
+    let q_cursor = pair_target_meta[2u * slot_global + 1u];
 
-    let bucket_global = pair_target_meta[2u * i];
-    let q_cursor = pair_target_meta[2u * i + 1u];
-
-    let subtask_idx = bucket_global / num_columns;
     let vi_offset = subtask_idx * input_size;
-
     let pt_idx = val_idx[vi_offset + q_cursor];
     var q_x: BigInt = new_point_x[pt_idx];
     var q_y: BigInt = new_point_y[pt_idx];
@@ -77,7 +83,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var p_x: BigInt = running_x[bucket_global];
     var p_y: BigInt = running_y[bucket_global];
 
-    var inv_d: BigInt = inv_deltas[i];
+    var inv_d: BigInt = inv_deltas[slot_global];
 
     // λ = (Q.y - P.y) * inv_delta
     var dy: BigInt = fr_sub(&q_y, &p_y);

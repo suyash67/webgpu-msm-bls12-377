@@ -19,8 +19,9 @@
 // collisions (delta == 0) silently, leaving the bucket "stuck"; for
 // SRS bases this never happens (collision probability ~ 2^-256).
 
-import { CpuTimer } from "./gpu";
+import { CpuTimer, Profiler } from "./gpu";
 import {
+  create_and_write_sb,
   create_and_write_ub,
   create_bind_group,
   create_sb,
@@ -101,31 +102,6 @@ const compile_pipeline_for = async (
   return { pipeline: got.pipeline, layout: got.bindGroupLayout };
 };
 
-// Optional debug dump captured during smvp_batch_affine_gpu. When the
-// caller passes an empty object, the orchestrator schedules
-// copyBufferToBuffer commands into the encoder for selected
-// intermediates and stores the staging buffers here. The caller is
-// responsible for mapping/reading them after the encoder has been
-// submitted (typically alongside the existing readback flow). One
-// staging buffer per stage; sizes are 3 * limb_byte_length for
-// running_x / bucket_x snapshots, 4 bytes for pair_counter.
-export type BatchAffineDebug = {
-  runningX_after_init?: GPUBuffer;        // running_x[0..3] for subtask 0
-  runningY_after_init?: GPUBuffer;        // running_y[0..3] for subtask 0
-  pair_counter_after_round0?: GPUBuffer;  // pair_counter[0] after subtask 0 round 0 schedule
-  runningX_after_rounds?: GPUBuffer;      // running_x[0..3] for subtask 0 after all rounds
-  runningY_after_rounds?: GPUBuffer;      // running_y[0..3] for subtask 0 after all rounds
-  // Workspace at the indices finalize reads for thread id=1
-  // (workspace_idx = h-1 for j=1, h+1 for j=0). Three entries each:
-  // [h-1, h, h+1]. After all rounds; subtask 0.
-  runningX_at_h?: GPUBuffer;
-  runningY_at_h?: GPUBuffer;
-  bucketActive_at_h?: GPUBuffer;
-  bucketX_after_finalize?: GPUBuffer;     // bucket_x[0..3]
-  bucketY_after_finalize?: GPUBuffer;     // bucket_y[0..3]
-  bucketZ_after_finalize?: GPUBuffer;     // bucket_z[0..3]
-};
-
 export const smvp_batch_affine_gpu = async (
   shaderManager: ShaderManager,
   device: GPUDevice,
@@ -142,7 +118,7 @@ export const smvp_batch_affine_gpu = async (
   bucket_sum_z_sb: GPUBuffer,
   cpu_timer: CpuTimer | undefined,
   context: GpuContext | undefined,
-  debug?: BatchAffineDebug,
+  profiler?: Profiler,
 ): Promise<void> => {
   const half_num_columns = num_columns / 2;
   const total_buckets = num_subtasks * num_columns;
@@ -156,16 +132,31 @@ export const smvp_batch_affine_gpu = async (
   const bucket_cursor_sb = create_sb(device, total_buckets * 4);
   const bucket_active_sb = create_sb(device, total_buckets * 4);
 
-  // Pair pool sized for one subtask's worth of pairs. The schedule
-  // kernel resets the counter per round, so this fits even though
-  // total pair-adds across all rounds is much higher.
-  const MAX_PAIRS = num_columns;
-  const pair_buf_size = MAX_PAIRS * limb_byte_length;
+  // Pair pool. Cross-subtask SMVP layout:
+  //   - SMVP path: each subtask owns a slice of `num_columns` slots.
+  //     Per-round dispatch covers ALL subtasks at once (z=T). Total
+  //     capacity needed: T * num_columns.
+  //   - Finalize path: T·h slots (each subtask owns h = num_columns/2).
+  // T*num_columns dominates (== 2 × T*h), so allocate to that.
+  const MAX_PAIRS_PER_SUBTASK = num_columns; // worst-case per round
+  const pool_capacity = num_subtasks * MAX_PAIRS_PER_SUBTASK;
+  const pair_buf_size = pool_capacity * limb_byte_length;
   const pair_delta_sb = create_sb(device, pair_buf_size);
   const pair_inv_sb = create_sb(device, pair_buf_size);
   const pair_prefix_sb = create_sb(device, pair_buf_size);
-  const pair_target_meta_sb = create_sb(device, MAX_PAIRS * 8); // vec2<u32>
-  const pair_counter_sb = create_sb(device, 4);
+  const pair_target_meta_sb = create_sb(device, pool_capacity * 8); // vec2<u32>
+  // Per-subtask atomic counters. cleared between rounds.
+  const pair_counter_sb = create_sb(device, num_subtasks * 4);
+  // Pre-filled count buffer for the finalize batch_inverse. T entries,
+  // each set to half_num_columns — every workgroup processes its own
+  // h-element slice. Inverse kernel reads count_buf[wid.x] for the
+  // per-workgroup count and uses the pitch uniform for the slice stride.
+  const finalize_count_sb = create_and_write_sb(
+    device,
+    new Uint8Array(
+      new Uint32Array(new Array(num_subtasks).fill(half_num_columns)).buffer,
+    ),
+  );
 
   // ----- Shaders -----
   const init_workgroup_size = 256;
@@ -179,12 +170,16 @@ export const smvp_batch_affine_gpu = async (
   const schedule_shader = shaderManager.gen_batch_affine_schedule_shader(
     schedule_workgroup_size,
   );
-  const inverse_shader = shaderManager.gen_batch_inverse_shader();
+  // Parallel two-level-scan batch inverse — single workgroup of 64
+  // threads cooperating, replaces the previous single-threaded variant
+  // that contributed ~3.9 s of serial GPU work per MSM at N=2^16.
+  const inverse_shader = shaderManager.gen_batch_inverse_parallel_shader();
   const apply_shader = shaderManager.gen_batch_affine_apply_scatter_shader(
     apply_workgroup_size,
   );
-  // Finalize uses the same dispatch geometry as legacy SMVP. Pick the
-  // workgroup size the same way the legacy path does.
+  // Finalize dispatch geometry — single dispatch covers all T·h IDs;
+  // z workgroups = num_subtasks, threading inside the kernel mirrors
+  // the legacy monolithic finalize layout.
   let f_workgroup_size = finalize_workgroup_size_default;
   let f_num_x_workgroups = 64;
   let f_num_y_workgroups =
@@ -203,10 +198,23 @@ export const smvp_batch_affine_gpu = async (
     f_num_y_workgroups = 1;
     f_num_z_workgroups = 1;
   }
-  const finalize_shader = shaderManager.gen_batch_affine_finalize_shader(
-    f_workgroup_size,
-    num_columns,
-  );
+  // Two-pass finalize. Pass A (collect) resolves p1/p2 per bucket and
+  // either writes the bucket directly (cases 1-3) or emits the affine
+  // delta to pair_delta. A single batch_inverse over those deltas
+  // produces all inverses with one shared fr_inv. Pass B (apply) reads
+  // its inv_delta and finishes the affine add. Replaces the previous
+  // monolithic finalize that called fr_inv per thread (~150 ms at
+  // T*h ≈ 524 K threads).
+  const finalize_collect_shader =
+    shaderManager.gen_batch_affine_finalize_collect_shader(
+      f_workgroup_size,
+      num_columns,
+    );
+  const finalize_apply_shader =
+    shaderManager.gen_batch_affine_finalize_apply_shader(
+      f_workgroup_size,
+      num_columns,
+    );
 
   const _compile_t0 = performance.now();
 
@@ -239,12 +247,12 @@ export const smvp_batch_affine_gpu = async (
       "storage",           // 4 bucket_cursor
       "storage",           // 5 pair_delta
       "storage",           // 6 pair_target_meta
-      "storage",           // 7 pair_counter (atomic)
+      "storage",           // 7 pair_counter (atomic, T entries)
       "uniform",           // 8 params
     ],
     schedule_shader,
     context,
-    `bn254:batch_affine_schedule:${num_columns}:${input_size}`,
+    `bn254:batch_affine_schedule:xsubtask-v1:${num_columns}:${input_size}`,
   );
 
   const inverse_pipe = await compile_pipeline_for(
@@ -253,11 +261,12 @@ export const smvp_batch_affine_gpu = async (
       "read-only-storage", // 0 inputs (= pair_delta)
       "storage",           // 1 prefix
       "storage",           // 2 outputs (= pair_inv)
-      "storage",           // 3 count_buf (atomic, atomicLoad)
+      "storage",           // 3 count_buf (atomic, atomicLoad; per-wg)
+      "uniform",           // 4 params (pitch)
     ],
     inverse_shader,
     context,
-    `bn254:batch_affine_inverse:${num_columns}:${input_size}`,
+    `bn254:batch_affine_inverse:parallel-v3-pitch:${num_columns}:${input_size}`,
   );
 
   const apply_pipe = await compile_pipeline_for(
@@ -270,15 +279,15 @@ export const smvp_batch_affine_gpu = async (
       "storage",           // 4 running_y
       "read-only-storage", // 5 pair_target_meta
       "read-only-storage", // 6 inv_deltas
-      "storage",           // 7 count_buf (atomic, atomicLoad)
+      "storage",           // 7 count_buf (atomic, atomicLoad; per-subtask)
       "uniform",           // 8 params
     ],
     apply_shader,
     context,
-    `bn254:batch_affine_apply:${num_columns}:${input_size}`,
+    `bn254:batch_affine_apply:xsubtask-v1:${num_columns}:${input_size}`,
   );
 
-  const finalize_pipe = await compile_pipeline_for(
+  const finalize_collect_pipe = await compile_pipeline_for(
     device,
     [
       "read-only-storage", // 0 running_x
@@ -287,11 +296,29 @@ export const smvp_batch_affine_gpu = async (
       "storage",           // 3 bucket_x
       "storage",           // 4 bucket_y
       "storage",           // 5 bucket_z
-      "uniform",           // 6 params
+      "storage",           // 6 pair_delta
+      "uniform",           // 7 params
     ],
-    finalize_shader,
+    finalize_collect_shader,
     context,
-    `bn254:batch_affine_finalize:v4-affine:${num_columns}:${input_size}:${f_workgroup_size}`,
+    `bn254:batch_affine_finalize_collect:v1:${num_columns}:${input_size}:${f_workgroup_size}`,
+  );
+
+  const finalize_apply_pipe = await compile_pipeline_for(
+    device,
+    [
+      "read-only-storage", // 0 running_x
+      "read-only-storage", // 1 running_y
+      "read-only-storage", // 2 bucket_active
+      "read-only-storage", // 3 pair_inv
+      "storage",           // 4 bucket_x
+      "storage",           // 5 bucket_y
+      "storage",           // 6 bucket_z
+      "uniform",           // 7 params
+    ],
+    finalize_apply_shader,
+    context,
+    `bn254:batch_affine_finalize_apply:v1:${num_columns}:${input_size}:${f_workgroup_size}`,
   );
 
   cpu_timer?.accumulate(
@@ -306,17 +333,13 @@ export const smvp_batch_affine_gpu = async (
     numbers_to_u8s([total_buckets, num_columns, input_size, 0]),
   );
 
-  // Schedule: T uniforms, one per subtask.
-  // (num_buckets=num_columns, subtask_idx, num_columns, input_size)
-  const schedule_ubs: GPUBuffer[] = [];
-  for (let t = 0; t < num_subtasks; t++) {
-    schedule_ubs.push(
-      create_and_write_ub(
-        device,
-        numbers_to_u8s([num_columns, t, num_columns, input_size]),
-      ),
-    );
-  }
+  // Schedule: single uniform shared across all subtasks. Cross-subtask
+  // dispatch derives the subtask index from global_id.z, so the uniform
+  // only carries layout constants. Layout: (num_columns, input_size, 0, 0)
+  const schedule_ub = create_and_write_ub(
+    device,
+    numbers_to_u8s([num_columns, input_size, 0, 0]),
+  );
 
   // Apply: 1 uniform (constant across subtasks). (num_columns, input_size, 0, 0)
   const apply_ub = create_and_write_ub(
@@ -324,7 +347,26 @@ export const smvp_batch_affine_gpu = async (
     numbers_to_u8s([num_columns, input_size, 0, 0]),
   );
 
-  // Finalize: (num_y_workgroups, num_z_workgroups, subtask_offset=0, workspace_stride=num_columns)
+  // Inverse: per-workgroup slice stride. Two clients with different
+  // pitches:
+  //   - SMVP: pitch = num_columns       (T workgroups, each subtask's
+  //                                       per-round pair pool slice)
+  //   - Finalize: pitch = half_num_columns (T workgroups, each subtask's
+  //                                          h-element slice)
+  const inverse_smvp_ub = create_and_write_ub(
+    device,
+    numbers_to_u8s([num_columns, 0, 0, 0]),
+  );
+  const inverse_finalize_ub = create_and_write_ub(
+    device,
+    numbers_to_u8s([half_num_columns, 0, 0, 0]),
+  );
+
+  // Finalize: single uniform shared across collect and apply. Both
+  // kernels run as one dispatch with z=num_subtasks, so num_z_workgroups
+  // in the uniform must match. subtask_offset=0 because the kernels
+  // derive their subtask from gidz / id-arithmetic.
+  // Layout: (num_y_workgroups, num_z_workgroups, 0, num_columns)
   const finalize_ub = create_and_write_ub(
     device,
     numbers_to_u8s([f_num_y_workgroups, f_num_z_workgroups, 0, num_columns]),
@@ -343,28 +385,26 @@ export const smvp_batch_affine_gpu = async (
     init_ub,
   ]);
 
-  const schedule_bgs: GPUBindGroup[] = [];
-  for (let t = 0; t < num_subtasks; t++) {
-    schedule_bgs.push(
-      create_bind_group(device, schedule_pipe.layout, [
-        all_csc_col_ptr_sb,
-        all_csc_val_idxs_sb,
-        point_x_sb,
-        running_x_sb,
-        bucket_cursor_sb,
-        pair_delta_sb,
-        pair_target_meta_sb,
-        pair_counter_sb,
-        schedule_ubs[t],
-      ]),
-    );
-  }
+  // Single schedule bind group — cross-subtask dispatch covers all T
+  // subtasks in one launch (z=T).
+  const schedule_bg = create_bind_group(device, schedule_pipe.layout, [
+    all_csc_col_ptr_sb,
+    all_csc_val_idxs_sb,
+    point_x_sb,
+    running_x_sb,
+    bucket_cursor_sb,
+    pair_delta_sb,
+    pair_target_meta_sb,
+    pair_counter_sb,
+    schedule_ub,
+  ]);
 
   const inverse_bg = create_bind_group(device, inverse_pipe.layout, [
     pair_delta_sb,
     pair_prefix_sb,
     pair_inv_sb,
     pair_counter_sb,
+    inverse_smvp_ub,
   ]);
 
   const apply_bg = create_bind_group(device, apply_pipe.layout, [
@@ -379,15 +419,46 @@ export const smvp_batch_affine_gpu = async (
     apply_ub,
   ]);
 
-  const finalize_bg = create_bind_group(device, finalize_pipe.layout, [
-    running_x_sb,
-    running_y_sb,
-    bucket_active_sb,
-    bucket_sum_x_sb,
-    bucket_sum_y_sb,
-    bucket_sum_z_sb,
-    finalize_ub,
+  // Single bind groups for collect and apply — finalize runs as one
+  // dispatch over T·h threads (z=num_subtasks). The inverse pass
+  // dispatches T workgroups, each handling one h-slice in parallel.
+  const finalize_collect_bg = create_bind_group(
+    device,
+    finalize_collect_pipe.layout,
+    [
+      running_x_sb,
+      running_y_sb,
+      bucket_active_sb,
+      bucket_sum_x_sb,
+      bucket_sum_y_sb,
+      bucket_sum_z_sb,
+      pair_delta_sb,
+      finalize_ub,
+    ],
+  );
+
+  const finalize_inverse_bg = create_bind_group(device, inverse_pipe.layout, [
+    pair_delta_sb,
+    pair_prefix_sb,
+    pair_inv_sb,
+    finalize_count_sb,
+    inverse_finalize_ub,
   ]);
+
+  const finalize_apply_bg = create_bind_group(
+    device,
+    finalize_apply_pipe.layout,
+    [
+      running_x_sb,
+      running_y_sb,
+      bucket_active_sb,
+      pair_inv_sb,
+      bucket_sum_x_sb,
+      bucket_sum_y_sb,
+      bucket_sum_z_sb,
+      finalize_ub,
+    ],
+  );
 
   // ----- Dispatch sequence -----
 
@@ -400,142 +471,111 @@ export const smvp_batch_affine_gpu = async (
     init_x_groups,
     1,
     1,
+    profiler?.stage("ba_init"),
   );
 
-  // Debug: capture running_x/y[0..3] after init.
-  const dbgSnapshotSize = 3 * limb_byte_length;
-  const mkDbg = (): GPUBuffer =>
-    device.createBuffer({
-      size: dbgSnapshotSize,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-    });
-  if (debug) {
-    const bx = mkDbg();
-    commandEncoder.copyBufferToBuffer(running_x_sb, 0, bx, 0, dbgSnapshotSize);
-    debug.runningX_after_init = bx;
-    const by = mkDbg();
-    commandEncoder.copyBufferToBuffer(running_y_sb, 0, by, 0, dbgSnapshotSize);
-    debug.runningY_after_init = by;
-  }
-
-  // 2. Round loop. MAX_ROUNDS upper-bounds bucket depth; the kernels
-  //    short-circuit when pair_counter == 0, so over-iterating is cheap.
-  // Bumped to 64 so we can rule out depth-truncation bugs while
-  // debugging correctness. At our scale the actual max is ≤ 8.
-  const MAX_ROUNDS = 64;
+  // 2. Round loop, cross-subtask parallel.
+  //
+  // Each round dispatches the schedule, inverse, and apply kernels
+  // ONCE — all subtasks run concurrently via the Z dispatch dimension.
+  // Idle subtasks (those whose buckets are exhausted) early-return per
+  // thread, so the cap is set by the worst-case bucket depth across
+  // every (subtask, bucket) pair.
+  //
+  // MAX_ROUNDS = 32 gives ~4× margin over the empirical "max depth ≤ 8"
+  // expected from the balls-in-bins distribution (avg load 2 per bucket
+  // at chunk_size=16, h=32768, N=2^16; Poisson tail puts P(depth > 12)
+  // at ~1e-6 per bucket × 32768 buckets ≈ 0.04 expected outliers).
+  const MAX_ROUNDS = 32;
   const sched_x_groups = Math.ceil(num_columns / schedule_workgroup_size);
-  const apply_x_groups = Math.ceil(MAX_PAIRS / apply_workgroup_size);
+  const apply_x_groups = Math.ceil(
+    MAX_PAIRS_PER_SUBTASK / apply_workgroup_size,
+  );
+  const counter_clear_bytes = num_subtasks * 4;
 
-  for (let t = 0; t < num_subtasks; t++) {
-    for (let round = 0; round < MAX_ROUNDS; round++) {
-      // Reset pair counter.
-      commandEncoder.clearBuffer(pair_counter_sb, 0, 4);
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    // Reset all per-subtask pair counters in one clear.
+    commandEncoder.clearBuffer(pair_counter_sb, 0, counter_clear_bytes);
 
-      // 2a. Schedule.
-      await execute_pipeline(
-        commandEncoder,
-        schedule_pipe.pipeline,
-        schedule_bgs[t],
-        sched_x_groups,
-        1,
-        1,
-      );
+    // Profile only the first 8 rounds — stays under the Profiler's
+    // 64-stage cap (Dawn rejects oversized QuerySets and wedges the
+    // device into silent-fail mode).
+    const sample_round = round < 8;
 
-      // Debug: capture pair_counter after the very first schedule
-      // (subtask 0, round 0). Tells us if schedule is producing pairs
-      // at all.
-      if (debug && t === 0 && round === 0) {
-        const buf = device.createBuffer({
-          size: 4,
-          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-        });
-        commandEncoder.copyBufferToBuffer(pair_counter_sb, 0, buf, 0, 4);
-        debug.pair_counter_after_round0 = buf;
-      }
+    // 2a. Schedule — all T subtasks in one dispatch (z=T).
+    await execute_pipeline(
+      commandEncoder,
+      schedule_pipe.pipeline,
+      schedule_bg,
+      sched_x_groups,
+      1,
+      num_subtasks,
+      sample_round ? profiler?.stage(`ba_schedule[r=${round}]`) : undefined,
+    );
 
-      // 2b. Batch inverse (single-threaded).
-      await execute_pipeline(
-        commandEncoder,
-        inverse_pipe.pipeline,
-        inverse_bg,
-        1,
-        1,
-        1,
-      );
+    // 2b. Batch inverse — T workgroups in parallel, each inverts its
+    // subtask's pair_delta slice (count_buf[k] = pair_counter[k]).
+    await execute_pipeline(
+      commandEncoder,
+      inverse_pipe.pipeline,
+      inverse_bg,
+      num_subtasks,
+      1,
+      1,
+      sample_round ? profiler?.stage(`ba_inverse[r=${round}]`) : undefined,
+    );
 
-      // 2c. Apply scatter.
-      await execute_pipeline(
-        commandEncoder,
-        apply_pipe.pipeline,
-        apply_bg,
-        apply_x_groups,
-        1,
-        1,
-      );
-    }
+    // 2c. Apply scatter — all T subtasks in one dispatch (z=T).
+    await execute_pipeline(
+      commandEncoder,
+      apply_pipe.pipeline,
+      apply_bg,
+      apply_x_groups,
+      1,
+      num_subtasks,
+      sample_round ? profiler?.stage(`ba_apply[r=${round}]`) : undefined,
+    );
   }
 
-  // Debug: capture running_x/y[0..3] after all rounds (subtask 0).
-  if (debug) {
-    const bx = mkDbg();
-    commandEncoder.copyBufferToBuffer(running_x_sb, 0, bx, 0, dbgSnapshotSize);
-    debug.runningX_after_rounds = bx;
-    const by = mkDbg();
-    commandEncoder.copyBufferToBuffer(running_y_sb, 0, by, 0, dbgSnapshotSize);
-    debug.runningY_after_rounds = by;
-
-    // Capture running_x/y at indices [h-1, h, h+1] for subtask 0.
-    // These are the workspace slots finalize reads for thread id=1
-    // (j=1: row_idx=h-1, j=0: row_idx=h+1) plus the empty middle.
-    const h_idx = num_columns / 2;
-    const at_h_offset = (h_idx - 1) * limb_byte_length;
-    const at_h_active_offset = (h_idx - 1) * 4;
-    const bxh = mkDbg();
-    commandEncoder.copyBufferToBuffer(
-      running_x_sb, at_h_offset, bxh, 0, dbgSnapshotSize,
-    );
-    debug.runningX_at_h = bxh;
-    const byh = mkDbg();
-    commandEncoder.copyBufferToBuffer(
-      running_y_sb, at_h_offset, byh, 0, dbgSnapshotSize,
-    );
-    debug.runningY_at_h = byh;
-    const bah = device.createBuffer({
-      size: 12,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-    });
-    commandEncoder.copyBufferToBuffer(
-      bucket_active_sb, at_h_active_offset, bah, 0, 12,
-    );
-    debug.bucketActive_at_h = bah;
-  }
-
-  // 3. Finalize.
+  // 3. Finalize — three single dispatches: collect → batch_inverse → apply.
+  //
+  // Pass A (collect): single dispatch over T·h threads. Each thread
+  // resolves p1/p2 for its bucket, writes the bucket directly for
+  // cases 1-3 (with R placeholder in pair_delta), or emits delta into
+  // pair_delta for case 4.
   await execute_pipeline(
     commandEncoder,
-    finalize_pipe.pipeline,
-    finalize_bg,
+    finalize_collect_pipe.pipeline,
+    finalize_collect_bg,
     f_num_x_workgroups,
     f_num_y_workgroups,
     f_num_z_workgroups,
+    profiler?.stage("ba_finalize_collect"),
   );
 
-  // Debug: capture bucket_x/y/z[0..3] after finalize.
-  if (debug) {
-    const bx = mkDbg();
-    commandEncoder.copyBufferToBuffer(
-      bucket_sum_x_sb, 0, bx, 0, dbgSnapshotSize,
-    );
-    debug.bucketX_after_finalize = bx;
-    const by = mkDbg();
-    commandEncoder.copyBufferToBuffer(
-      bucket_sum_y_sb, 0, by, 0, dbgSnapshotSize,
-    );
-    debug.bucketY_after_finalize = by;
-    const bz = mkDbg();
-    commandEncoder.copyBufferToBuffer(
-      bucket_sum_z_sb, 0, bz, 0, dbgSnapshotSize,
-    );
-    debug.bucketZ_after_finalize = bz;
-  }
+  // Pass B (batch_inverse): T workgroups in parallel — each handles
+  // one h-element slice (workgroup k inverts pair_delta[k·h..(k+1)·h-1]).
+  // Spreads the inversion across SMs instead of running on a single SM.
+  await execute_pipeline(
+    commandEncoder,
+    inverse_pipe.pipeline,
+    finalize_inverse_bg,
+    num_subtasks,
+    1,
+    1,
+    profiler?.stage("ba_finalize_inverse"),
+  );
+
+  // Pass C (apply): single dispatch over T·h threads. Cases 1-3
+  // early-return (bucket already written by collect). Case 4 reads
+  // inv_delta[id] and writes the affine sum.
+  await execute_pipeline(
+    commandEncoder,
+    finalize_apply_pipe.pipeline,
+    finalize_apply_bg,
+    f_num_x_workgroups,
+    f_num_y_workgroups,
+    f_num_z_workgroups,
+    profiler?.stage("ba_finalize_apply"),
+  );
 };

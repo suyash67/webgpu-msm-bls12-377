@@ -94,4 +94,35 @@ describe("Batch-affine shader render diagnostic", () => {
     console.log(code);
     expect(code).toContain("@compute");
   });
+
+  test("horner_reduce renders with production BN254 params", () => {
+    const code = tryRender("horner_reduce_bn254.template.wgsl", {
+      ...baseVars,
+      num_subtasks: 16,
+      b_workgroup_size: 256,
+      chunk_size: 16,
+    });
+    console.log("=== horner_reduce_bn254.template.wgsl (T=16 bwg=256 cs=16) ===");
+    console.log(code);
+    expect(code).toContain("@compute");
+    expect(code).toContain("@workgroup_size(16)");
+    expect(code).toContain("const T: u32 = 16u;");
+    expect(code).toContain("const B_WG_SIZE: u32 = 256u;");
+    expect(code).toContain("const CHUNK_SIZE: u32 = 16u;");
+    // Sanity: no unresolved mustache placeholders left.
+    expect(code).not.toContain("{{");
+    expect(code).not.toContain("}}");
+  });
+
+  test("horner_reduce renders with GLV BN254 params", () => {
+    const code = tryRender("horner_reduce_bn254.template.wgsl", {
+      ...baseVars,
+      num_subtasks: 8,
+      b_workgroup_size: 256,
+      chunk_size: 16,
+    });
+    expect(code).toContain("@workgroup_size(8)");
+    expect(code).toContain("const T: u32 = 8u;");
+    expect(code).not.toContain("{{");
+  });
 });
