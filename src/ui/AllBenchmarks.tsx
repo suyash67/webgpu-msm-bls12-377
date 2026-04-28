@@ -10,7 +10,7 @@ import {
   wasm_compute_bn254_msm_bb_st,
   wasm_compute_bn254_msm_bb_mt,
 } from '../reference/reference';
-import { compute_msm, compute_bn254_msm } from '../submission/submission';
+import { compute_msm, compute_bn254_msm, compute_atheonxyz_bn254_msm } from '../submission/submission';
 import { Bn254DebugTraceButton } from './Bn254DebugTraceButton';
 import { WarmBn254Benchmark } from './WarmBn254Benchmark';
 import { RooflineBench } from './RooflineBench';
@@ -300,6 +300,15 @@ export const AllBenchmarks: React.FC = () => {
             msmFunc={compute_bn254_msm}
             postResult={postResult}
             bold={true}
+          />
+          <Benchmark
+            name={'Atheonxyz WebGPU MSM (BN254) — jolt-gpu PR#5 port'}
+            disabled={disabledBenchmark}
+            baseAffinePoints={bufferPoints}
+            scalars={bufferScalars}
+            expectedResult={expectedResult}
+            msmFunc={compute_atheonxyz_bn254_msm}
+            postResult={postResult}
           />
           <Bn254DebugTraceButton
             bufferPoints={bufferPoints}

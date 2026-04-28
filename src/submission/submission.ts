@@ -117,6 +117,8 @@ export const compute_msm = async (
     force_recompile,
   );
 
+export { compute_atheonxyz_bn254_msm } from "./implementation/atheonxyz_bn254_msm";
+
 export const compute_bn254_msm = async (
   baseAffinePoints: BigIntPoint[] | U32ArrayPoint[] | Buffer,
   scalars: bigint[] | Uint32Array[] | Buffer,
