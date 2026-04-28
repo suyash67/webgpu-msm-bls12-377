@@ -482,11 +482,29 @@ export const smvp_batch_affine_gpu = async (
   // thread, so the cap is set by the worst-case bucket depth across
   // every (subtask, bucket) pair.
   //
-  // MAX_ROUNDS = 32 gives ~4× margin over the empirical "max depth ≤ 8"
-  // expected from the balls-in-bins distribution (avg load 2 per bucket
-  // at chunk_size=16, h=32768, N=2^16; Poisson tail puts P(depth > 12)
-  // at ~1e-6 per bucket × 32768 buckets ≈ 0.04 expected outliers).
-  const MAX_ROUNDS = 32;
+  // MAX_ROUNDS is a hard cap on bucket depth — pairs scheduled past it
+  // are silently dropped, producing a wrong MSM. The bottleneck is
+  // subtask 15 (the top 16-bit chunk of a 256-bit scalar): BN254 Fr is
+  // ~2^253.77, so chunk 15 only takes values in [0, ~12000), not the
+  // full [0, 65536). Effective bucket count for that subtask ≈ 12000,
+  // so its avg load is N/12000 (~5× higher than the other 15 subtasks).
+  // Max depth across 12000 buckets ≈ λ + sqrt(2·λ·ln(12000)), and we
+  // pick MAX_ROUNDS ~ 2× that for safety:
+  //
+  //   N=2^16: λ=5.5,  max~15,  MAX_ROUNDS=64
+  //   N=2^17: λ=10.9, max~25,  MAX_ROUNDS=64
+  //   N=2^18: λ=21.8, max~42,  MAX_ROUNDS=96
+  //   N=2^19: λ=43.7, max~73,  MAX_ROUNDS=192
+  //   N=2^20: λ=87.4, max~129, MAX_ROUNDS=256
+  //
+  // Each idle round costs a clearBuffer + 3 dispatches + bind-group
+  // bind, so don't blanket-set 256. The right fix is indirect dispatch
+  // with early-exit on `pair_counter == 0` — let the GPU itself decide.
+  let MAX_ROUNDS: number;
+  if (input_size >= 1 << 20) MAX_ROUNDS = 256;
+  else if (input_size >= 1 << 19) MAX_ROUNDS = 192;
+  else if (input_size >= 1 << 18) MAX_ROUNDS = 96;
+  else MAX_ROUNDS = 64;
   const sched_x_groups = Math.ceil(num_columns / schedule_workgroup_size);
   const apply_x_groups = Math.ceil(
     MAX_PAIRS_PER_SUBTASK / apply_workgroup_size,

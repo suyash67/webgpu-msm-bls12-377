@@ -4,12 +4,7 @@ import ReactDOM from "react-dom";
 import './main.css';
 import { AllBenchmarks } from "./ui/AllBenchmarks";
 
-const App = () => (
-  <>
-    <h1 className="font-bold">MSM Benchmarks {new Date().toLocaleDateString()}</h1>
-    <AllBenchmarks />
-  </>
-);
+const App = () => <AllBenchmarks />;
 
 ReactDOM.render(
   <React.StrictMode>
