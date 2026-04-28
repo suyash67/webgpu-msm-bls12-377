@@ -76,6 +76,133 @@ function packParams(params: number[]): Uint8Array {
 
 const COMMON_PRELUDE = `${bn254CommonWgsl}\n${msmG1CurveWgsl}\n`;
 
+// ── Warm cache ──────────────────────────────────────────────────────
+//
+// The atheonxyz kernels are unchanged, but their host orchestration
+// originally created a fresh device + recompiled all 7 pipelines per
+// MSM call (and called device.destroy() at the end). That charges
+// ~50–150 ms of pipeline-compile + device-init handshake to every
+// click after the first.
+//
+// We cache the device, the 4 bind-group layouts, and the 7 compiled
+// pipelines at module scope. Per-call work is reduced to: Mont
+// conversion of points (host bigint loop), buffer creation/upload,
+// bind-group creation, dispatch encoding, and readback.
+//
+// Per-call buffers are explicitly .destroy()'d after readback so we
+// don't leak GPU memory across clicks (the bucket buffer alone is
+// ~1.6 MB at window=10, and would scale further if the window grows).
+//
+// device.lost invalidates the cache so the next call starts fresh.
+type WarmAtheon = {
+  device: GPUDevice;
+  layouts: {
+    csc: GPUBindGroupLayout;
+    smvp: GPUBindGroupLayout;
+    pbpr: GPUBindGroupLayout;
+    horner: GPUBindGroupLayout;
+  };
+  pipelines: {
+    decompose: GPUComputePipeline;
+    prefix_sum: GPUComputePipeline;
+    scatter_csc: GPUComputePipeline;
+    smvp: GPUComputePipeline;
+    bpr_stage_1: GPUComputePipeline;
+    bpr_stage_2: GPUComputePipeline;
+    horner: GPUComputePipeline;
+  };
+};
+
+let warm: WarmAtheon | null = null;
+let warmInit: Promise<WarmAtheon> | null = null;
+
+async function getWarm(): Promise<WarmAtheon> {
+  if (warm) return warm;
+  if (warmInit) return warmInit;
+  warmInit = (async () => {
+    const device = await get_device();
+    device.lost.then(() => {
+      // GPU context died — drop the cache so the next call rebuilds.
+      warm = null;
+      warmInit = null;
+    });
+
+    const csc_layout = create_bind_group_layout(device, [
+      "read-only-storage", // 0 scalars
+      "storage", // 1 col_indices
+      "storage", // 2 col_ptr (atomic)
+      "storage", // 3 val_idxs
+      "storage", // 4 scatter_cnt (atomic)
+      "read-only-storage", // 5 params
+    ]);
+    const smvp_layout = create_bind_group_layout(device, [
+      "read-only-storage", // 0 row_ptr
+      "read-only-storage", // 1 val_idx
+      "read-only-storage", // 2 points_raw
+      "storage", // 3 buckets
+      "read-only-storage", // 4 params
+    ]);
+    const pbpr_layout = create_bind_group_layout(device, [
+      "storage", // 0 bucket_sums
+      "storage", // 1 g_points
+      "read-only-storage", // 2 params
+    ]);
+    const horner_layout = create_bind_group_layout(device, [
+      "read-only-storage", // 0 g_points
+      "storage", // 1 results
+      "read-only-storage", // 2 params
+    ]);
+
+    const cscSrc = msmCscSetupWgsl as string;
+    const smvpSrc = `${COMMON_PRELUDE}${msmSmvpWgsl as string}`;
+    const pbprSrc = `${COMMON_PRELUDE}${msmPbprWgsl as string}`;
+    const hornerSrc = `${COMMON_PRELUDE}${msmHornerWgsl as string}`;
+
+    // Compile all 7 pipelines concurrently. createComputePipelineAsync
+    // (used inside create_compute_pipeline) lets Dawn schedule the
+    // shader-module compiles in parallel; awaiting them sequentially
+    // would serialize that work.
+    const [
+      decompose,
+      prefix_sum,
+      scatter_csc,
+      smvp,
+      bpr_stage_1,
+      bpr_stage_2,
+      horner,
+    ] = await Promise.all([
+      create_compute_pipeline(device, [csc_layout], cscSrc, "decompose_scalars"),
+      create_compute_pipeline(device, [csc_layout], cscSrc, "prefix_sum"),
+      create_compute_pipeline(device, [csc_layout], cscSrc, "scatter_csc"),
+      create_compute_pipeline(device, [smvp_layout], smvpSrc, "smvp"),
+      create_compute_pipeline(device, [pbpr_layout], pbprSrc, "bpr_stage_1"),
+      create_compute_pipeline(device, [pbpr_layout], pbprSrc, "bpr_stage_2"),
+      create_compute_pipeline(device, [horner_layout], hornerSrc, "horner_reduce"),
+    ]);
+
+    warm = {
+      device,
+      layouts: {
+        csc: csc_layout,
+        smvp: smvp_layout,
+        pbpr: pbpr_layout,
+        horner: horner_layout,
+      },
+      pipelines: {
+        decompose,
+        prefix_sum,
+        scatter_csc,
+        smvp,
+        bpr_stage_1,
+        bpr_stage_2,
+        horner,
+      },
+    };
+    return warm;
+  })();
+  return warmInit;
+}
+
 export async function compute_atheonxyz_bn254_msm(
   baseAffinePoints: BigIntPoint[] | U32ArrayPoint[] | Buffer,
   scalars: bigint[] | Uint32Array[] | Buffer,
@@ -93,20 +220,6 @@ export async function compute_atheonxyz_bn254_msm(
     );
   }
 
-  // ── Pippenger parameters ──────────────────────────────────────────
-  // window_size is PINNED to 10. The atheonxyz prefix_sum kernel
-  // (msm_csc_setup.wgsl ~line 116) hardcodes
-  //     var<workgroup> shared_scan: array<u32, 1088>;
-  // and the comment at line 110 says explicitly "For window=10
-  // (numColumns=1024, n=1025) …". Any window > 10 makes
-  // n = num_columns + 1 exceed 1088, the kernel writes past the end
-  // of shared_scan (undefined behaviour in WGSL — Dawn silently
-  // discards out-of-bounds workgroup-array writes), and every CSC
-  // column-pointer past index 1087 stays at its histogram value
-  // instead of the prefix-summed value. SMVP then reads garbage row
-  // ranges and the MSM result is deterministic-but-wrong.
-  // Don't change without resizing shared_scan in the shader and
-  // re-validating end-to-end against compute_bn254_msm.
   const window_size = WINDOW_SIZE;
   const num_columns = NUM_COLUMNS;
   const half_columns = HALF_COLUMNS;
@@ -118,95 +231,81 @@ export async function compute_atheonxyz_bn254_msm(
   const XYZZ_BYTES = 4 * BIGINT_BYTES; // 128
   const JACOBIAN_BYTES = 3 * BIGINT_BYTES; // 96
 
-  const device = await get_device();
+  const { device, layouts, pipelines } = await getWarm();
+
+  // ── Per-call buffers ─────────────────────────────────────────────
+  const scalars_buf = create_and_write_sb(device, new Uint8Array(scalars));
+  const points_mont = pointsToMontLeBytes(baseAffinePoints, N);
+  const points_buf = create_and_write_sb(device, points_mont);
+
+  const col_indices_buf = create_sb(device, total_subtasks * N * 4);
+  const col_ptr_buf = create_sb(device, total_subtasks * (num_columns + 1) * 4);
+  const val_idxs_buf = create_sb(device, total_subtasks * N * 4);
+  const scatter_cnt_buf = create_sb(device, total_subtasks * num_columns * 4);
+
+  // CSC params: [numPoints, numColumns, windowSize, subtasksPerMSM,
+  //              batchSize, totalSubtasks, NUM_LIMBS]
+  const csc_params_buf = create_and_write_sb(
+    device,
+    packParams([
+      N,
+      num_columns,
+      window_size,
+      subtasks_per_msm,
+      batch_size,
+      total_subtasks,
+      NUM_LIMBS,
+    ]),
+  );
+
+  // SMVP params: [input_size, num_columns, num_subtasks,
+  //               subtask_offset, csc_base_offset]
+  const smvp_params_buf = create_and_write_sb(
+    device,
+    packParams([N, num_columns, total_subtasks, 0, 0]),
+  );
+
+  // BPR params: [num_columns, subtask_offset]
+  const bpr_params_buf = create_and_write_sb(
+    device,
+    packParams([num_columns, 0]),
+  );
+
+  // Horner params: [batch_size, subtasks_per_msm, b_wg_size, window_size]
+  const horner_params_buf = create_and_write_sb(
+    device,
+    packParams([batch_size, subtasks_per_msm, BPR_WG_SIZE, window_size]),
+  );
+
+  const bucket_sums_buf = create_sb(
+    device,
+    total_subtasks * half_columns * XYZZ_BYTES,
+  );
+  const g_points_buf = create_sb(
+    device,
+    total_subtasks * BPR_WG_SIZE * XYZZ_BYTES,
+  );
+  const results_buf = create_sb(device, batch_size * JACOBIAN_BYTES);
+
+  const perCallBuffers = [
+    scalars_buf,
+    points_buf,
+    col_indices_buf,
+    col_ptr_buf,
+    val_idxs_buf,
+    scatter_cnt_buf,
+    csc_params_buf,
+    smvp_params_buf,
+    bpr_params_buf,
+    horner_params_buf,
+    bucket_sums_buf,
+    g_points_buf,
+    results_buf,
+  ];
 
   try {
-    // ── Buffers ──────────────────────────────────────────────────────
-    const scalars_buf = create_and_write_sb(device, new Uint8Array(scalars));
-    const points_mont = pointsToMontLeBytes(baseAffinePoints, N);
-    const points_buf = create_and_write_sb(device, points_mont);
-
-    const col_indices_buf = create_sb(device, total_subtasks * N * 4);
-    const col_ptr_buf = create_sb(device, total_subtasks * (num_columns + 1) * 4);
-    const val_idxs_buf = create_sb(device, total_subtasks * N * 4);
-    const scatter_cnt_buf = create_sb(device, total_subtasks * num_columns * 4);
-
-    // CSC params: [numPoints, numColumns, windowSize, subtasksPerMSM,
-    //              batchSize, totalSubtasks, NUM_LIMBS]
-    const csc_params_buf = create_and_write_sb(
-      device,
-      packParams([
-        N,
-        num_columns,
-        window_size,
-        subtasks_per_msm,
-        batch_size,
-        total_subtasks,
-        NUM_LIMBS,
-      ]),
-    );
-
-    // SMVP params: [input_size, num_columns, num_subtasks,
-    //               subtask_offset, csc_base_offset]
-    const smvp_params_buf = create_and_write_sb(
-      device,
-      packParams([N, num_columns, total_subtasks, 0, 0]),
-    );
-
-    // BPR params: [num_columns, subtask_offset]
-    const bpr_params_buf = create_and_write_sb(
-      device,
-      packParams([num_columns, 0]),
-    );
-
-    // Horner params: [batch_size, subtasks_per_msm, b_wg_size, window_size]
-    const horner_params_buf = create_and_write_sb(
-      device,
-      packParams([batch_size, subtasks_per_msm, BPR_WG_SIZE, window_size]),
-    );
-
-    const bucket_sums_buf = create_sb(
-      device,
-      total_subtasks * half_columns * XYZZ_BYTES,
-    );
-    const g_points_buf = create_sb(
-      device,
-      total_subtasks * BPR_WG_SIZE * XYZZ_BYTES,
-    );
-    const results_buf = create_sb(device, batch_size * JACOBIAN_BYTES);
-
-    // ── Pipelines ────────────────────────────────────────────────────
-    // CSC setup: 6 storage bindings — 5 storage rw + scalars (read) + params (read)
-    // Bind layout per kernel: list types in binding order.
-    const csc_layout = create_bind_group_layout(device, [
-      "read-only-storage", // 0 scalars
-      "storage", // 1 col_indices
-      "storage", // 2 col_ptr (atomic)
-      "storage", // 3 val_idxs
-      "storage", // 4 scatter_cnt (atomic)
-      "read-only-storage", // 5 params
-    ]);
-    const cscSrc = msmCscSetupWgsl as string;
-    const decompose_pipeline = await create_compute_pipeline(
-      device,
-      [csc_layout],
-      cscSrc,
-      "decompose_scalars",
-    );
-    const prefix_sum_pipeline = await create_compute_pipeline(
-      device,
-      [csc_layout],
-      cscSrc,
-      "prefix_sum",
-    );
-    const scatter_csc_pipeline = await create_compute_pipeline(
-      device,
-      [csc_layout],
-      cscSrc,
-      "scatter_csc",
-    );
-
-    const csc_bg = create_bind_group(device, csc_layout, [
+    // ── Bind groups (cheap; layouts are cached) ────────────────────
+    const csc_bg = create_bind_group(device, layouts.csc, [
       scalars_buf,
       col_indices_buf,
       col_ptr_buf,
@@ -214,98 +313,52 @@ export async function compute_atheonxyz_bn254_msm(
       scatter_cnt_buf,
       csc_params_buf,
     ]);
-
-    const smvp_layout = create_bind_group_layout(device, [
-      "read-only-storage", // 0 row_ptr (col_ptr_buf)
-      "read-only-storage", // 1 val_idx
-      "read-only-storage", // 2 points_raw
-      "storage", // 3 buckets
-      "read-only-storage", // 4 params
-    ]);
-    const smvp_pipeline = await create_compute_pipeline(
-      device,
-      [smvp_layout],
-      `${COMMON_PRELUDE}${msmSmvpWgsl as string}`,
-      "smvp",
-    );
-    const smvp_bg = create_bind_group(device, smvp_layout, [
+    const smvp_bg = create_bind_group(device, layouts.smvp, [
       col_ptr_buf,
       val_idxs_buf,
       points_buf,
       bucket_sums_buf,
       smvp_params_buf,
     ]);
-
-    const pbpr_layout = create_bind_group_layout(device, [
-      "storage", // 0 bucket_sums
-      "storage", // 1 g_points
-      "read-only-storage", // 2 params
-    ]);
-    const pbpr_src = `${COMMON_PRELUDE}${msmPbprWgsl as string}`;
-    const bpr_stage_1_pipeline = await create_compute_pipeline(
-      device,
-      [pbpr_layout],
-      pbpr_src,
-      "bpr_stage_1",
-    );
-    const bpr_stage_2_pipeline = await create_compute_pipeline(
-      device,
-      [pbpr_layout],
-      pbpr_src,
-      "bpr_stage_2",
-    );
-    const pbpr_bg = create_bind_group(device, pbpr_layout, [
+    const pbpr_bg = create_bind_group(device, layouts.pbpr, [
       bucket_sums_buf,
       g_points_buf,
       bpr_params_buf,
     ]);
-
-    const horner_layout = create_bind_group_layout(device, [
-      "read-only-storage", // 0 g_points
-      "storage", // 1 results
-      "read-only-storage", // 2 params
-    ]);
-    const horner_pipeline = await create_compute_pipeline(
-      device,
-      [horner_layout],
-      `${COMMON_PRELUDE}${msmHornerWgsl as string}`,
-      "horner_reduce",
-    );
-    const horner_bg = create_bind_group(device, horner_layout, [
+    const horner_bg = create_bind_group(device, layouts.horner, [
       g_points_buf,
       results_buf,
       horner_params_buf,
     ]);
 
-    // ── Dispatch ─────────────────────────────────────────────────────
+    // ── Dispatch ───────────────────────────────────────────────────
     const encoder = device.createCommandEncoder();
 
     const decompose_wgs = Math.ceil((batch_size * N) / 256);
-    await execute_pipeline(encoder, decompose_pipeline, csc_bg, decompose_wgs);
-    await execute_pipeline(encoder, prefix_sum_pipeline, csc_bg, total_subtasks);
-    await execute_pipeline(encoder, scatter_csc_pipeline, csc_bg, decompose_wgs);
+    await execute_pipeline(encoder, pipelines.decompose, csc_bg, decompose_wgs);
+    await execute_pipeline(encoder, pipelines.prefix_sum, csc_bg, total_subtasks);
+    await execute_pipeline(encoder, pipelines.scatter_csc, csc_bg, decompose_wgs);
 
-    // SMVP: each thread handles one (subtask, mapped_col); WG_SIZE=64.
     const smvp_total_threads = total_subtasks * half_columns;
     const smvp_wgs = Math.ceil(smvp_total_threads / 64);
-    await execute_pipeline(encoder, smvp_pipeline, smvp_bg, smvp_wgs);
+    await execute_pipeline(encoder, pipelines.smvp, smvp_bg, smvp_wgs);
 
-    // BPR: dispatch (1, total_subtasks, 1) — one workgroup per subtask.
-    await execute_pipeline(encoder, bpr_stage_1_pipeline, pbpr_bg, 1, total_subtasks);
-    await execute_pipeline(encoder, bpr_stage_2_pipeline, pbpr_bg, 1, total_subtasks);
+    await execute_pipeline(encoder, pipelines.bpr_stage_1, pbpr_bg, 1, total_subtasks);
+    await execute_pipeline(encoder, pipelines.bpr_stage_2, pbpr_bg, 1, total_subtasks);
 
-    // Horner: ceil(batch_size / 64) — for batch_size=1, single workgroup.
-    await execute_pipeline(encoder, horner_pipeline, horner_bg, Math.ceil(batch_size / 64));
+    await execute_pipeline(
+      encoder,
+      pipelines.horner,
+      horner_bg,
+      Math.ceil(batch_size / 64),
+    );
 
-    // ── Read back ────────────────────────────────────────────────────
     const [resultBytes] = await read_from_gpu(device, encoder, [results_buf]);
 
-    // results layout: per MSM, 24 u32 = (X:8, Y:8, Z:8) Jacobian, Mont form.
     const X_mont = leBytesToBigInt(resultBytes.subarray(0, 32));
     const Y_mont = leBytesToBigInt(resultBytes.subarray(32, 64));
     const Z_mont = leBytesToBigInt(resultBytes.subarray(64, 96));
 
-    // Convert Mont → integer.
     const X = (X_mont * R_INV) % BN254_P;
     const Y = (Y_mont * R_INV) % BN254_P;
     const Z = (Z_mont * R_INV) % BN254_P;
@@ -322,6 +375,6 @@ export async function compute_atheonxyz_bn254_msm(
 
     return { x, y };
   } finally {
-    device.destroy();
+    for (const b of perCallBuffers) b.destroy();
   }
 }
