@@ -177,22 +177,25 @@ export const smvp_batch_affine_gpu = async (
   const pair_target_meta_sb = acquire_ws("pair_target_meta", pool_capacity * 8); // vec2<u32>
   // Per-subtask atomic counters. cleared between rounds.
   const pair_counter_sb = acquire_ws("pair_counter", num_subtasks * 4);
-  // Indirect-dispatch arg buffer. Layout: 6 u32s (24 B):
-  //   args[0..3] = inverse (X, Y, Z)
-  //   args[3..6] = apply  (X, Y, Z)
-  // Filled by the dispatch_args kernel each round; read by the inverse
-  // and apply dispatches via dispatchWorkgroupsIndirect. Needs INDIRECT
-  // usage in addition to the standard storage flags.
+  // Indirect-dispatch arg buffer. Layout: 9 u32s (36 B):
+  //   args[0..3] = schedule (X, Y, Z)   — for the *next* round
+  //   args[3..6] = inverse  (X, Y, Z)   — for *this* round
+  //   args[6..9] = apply    (X, Y, Z)   — for *this* round
+  // Filled by the dispatch_args kernel after each round's schedule;
+  // schedule[r+1] reads what dispatch_args[r] wrote, so the indirect
+  // chain naturally elides the round loop's late-round work once
+  // pair_counter hits zero (every cursor exhausted = monotonic).
+  // Needs INDIRECT usage in addition to the standard storage flags.
   let dispatch_args_sb: GPUBuffer;
   if (context !== undefined) {
     dispatch_args_sb = context.acquirePersistentBuffer(
       `${ws_key}:dispatch_args`,
-      24,
+      36,
       GPUBufferUsage.INDIRECT,
     );
   } else {
     dispatch_args_sb = device.createBuffer({
-      size: 24,
+      size: 36,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_SRC |
@@ -455,10 +458,20 @@ export const smvp_batch_affine_gpu = async (
     numbers_to_u8s([num_columns, input_size, 0, 0]),
   );
 
-  // Dispatch-args kernel uniform: (num_subtasks, apply_workgroup_size, 0, 0).
+  // Dispatch-args kernel uniform: (num_subtasks, apply_workgroup_size,
+  // sched_x_groups, 0). sched_x_groups is the full-X dim for ba_schedule;
+  // dispatch_args writes this verbatim into schedule's next-round arg
+  // triple unless max_count==0 in which case it writes 0 to elide the
+  // dispatch.
+  const sched_x_groups = Math.ceil(num_columns / schedule_workgroup_size);
   const dispatch_args_ub = acquire_ub(
     "dispatch_args_ub",
-    numbers_to_u8s([num_subtasks, apply_workgroup_size, 0, 0]),
+    numbers_to_u8s([
+      num_subtasks,
+      apply_workgroup_size,
+      sched_x_groups,
+      0,
+    ]),
   );
 
   // Inverse: per-workgroup slice stride. Two clients with different
@@ -678,10 +691,26 @@ export const smvp_batch_affine_gpu = async (
     else if (input_size >= 1 << 18) MAX_ROUNDS = 96;
     else MAX_ROUNDS = 64;
   }
-  const sched_x_groups = Math.ceil(num_columns / schedule_workgroup_size);
-  // apply's X dim is computed on the GPU each round (in the
-  // dispatch_args kernel) — the apply pass uses dispatchWorkgroupsIndirect.
+  // schedule_x, inverse_x, apply_x are all computed on the GPU each
+  // round (in the dispatch_args kernel). All three passes use
+  // dispatchWorkgroupsIndirect.
   const counter_clear_bytes = num_subtasks * 4;
+
+  // Pre-seed dispatch_args with round 0's schedule arg triple. Round 0
+  // schedule must run full size — there's no previous round whose
+  // pair_counter could tell us otherwise. From round 1 onward, the
+  // dispatch_args kernel rewrites this slot at the end of each round
+  // based on whether pair_counter went to zero.
+  //
+  // Inverse/apply slots are left zero here; they're written by
+  // dispatch_args BEFORE inverse/apply read them in the same round,
+  // so initial values don't matter.
+  const initial_args = new Uint32Array([
+    sched_x_groups, 1, num_subtasks, // schedule (read by round 0)
+    0, 0, 0,                         // inverse  (written before read each round)
+    0, 0, 0,                         // apply    (written before read each round)
+  ]);
+  device.queue.writeBuffer(dispatch_args_sb, 0, initial_args.buffer);
 
   // Per-stage profiling budgets (kept in sync with PROFILE_*_ROUNDS
   // exports below). Rationale, given the 64-stage Dawn QuerySet cap:
@@ -716,23 +745,26 @@ export const smvp_batch_affine_gpu = async (
     const sample_inverse = round < PROFILE_INVERSE_ROUNDS;
     const sample_apply = round < PROFILE_APPLY_ROUNDS;
 
-    // 2a. Schedule — all T subtasks in one dispatch (z=T).
-    await execute_pipeline(
+    // 2a. Schedule — INDIRECT. Reads schedule_x at args[0..3], which
+    // was either pre-seeded (round 0) or written by the previous round's
+    // dispatch_args kernel. Once any round produces pair_counter==0
+    // (every cursor exhausted = monotonic), schedule_x stays at 0 for
+    // every subsequent round and the dispatch becomes a near-zero
+    // empty pass.
+    execute_pipeline_indirect(
       commandEncoder,
       schedule_pipe.pipeline,
       schedule_bg,
-      sched_x_groups,
-      1,
-      num_subtasks,
+      dispatch_args_sb,
+      0,
       sample_schedule ? profiler?.stage(`ba_schedule[r=${round}]`) : undefined,
     );
 
     // 2b. Compute indirect-dispatch args from pair_counter. Single
     // workgroup of one thread; reads the per-subtask atomic counts
-    // schedule just wrote and emits (X, Y, Z) triples for inverse and
-    // apply into dispatch_args_sb. Lets the next two passes skip empty
-    // rounds entirely and shrink with the actual max pair count. Not
-    // profiled — see budget rationale above.
+    // schedule just wrote and emits (X, Y, Z) triples for the next
+    // round's schedule and this round's inverse + apply. Not profiled —
+    // see budget rationale above.
     await execute_pipeline(
       commandEncoder,
       dispatch_args_pipe.pipeline,
@@ -751,7 +783,7 @@ export const smvp_batch_affine_gpu = async (
       inverse_pipe.pipeline,
       inverse_bg,
       dispatch_args_sb,
-      0,
+      12,
       sample_inverse ? profiler?.stage(`ba_inverse[r=${round}]`) : undefined,
     );
 
@@ -762,7 +794,7 @@ export const smvp_batch_affine_gpu = async (
       apply_pipe.pipeline,
       apply_bg,
       dispatch_args_sb,
-      12,
+      24,
       sample_apply ? profiler?.stage(`ba_apply[r=${round}]`) : undefined,
     );
   }

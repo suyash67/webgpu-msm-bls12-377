@@ -1,17 +1,38 @@
 // Per-round indirect-dispatch argument writer for the batch-affine pipeline.
 //
 // Reads the per-subtask pair counters that the schedule kernel just wrote,
-// computes max_count across subtasks, and emits two dispatchWorkgroupsIndirect
-// arg triples into `dispatch_args`:
+// computes max_count across subtasks, and writes three
+// dispatchWorkgroupsIndirect arg triples into `dispatch_args`:
 //
-//   args[0..2] = (T or 0, 1, 1)        -- inverse dispatch (T workgroups, gated)
-//   args[3..5] = (ceil(max/wg), 1, T)  -- apply dispatch (X = max pairs, Z = T)
+//   args[0..3] = schedule (X, 1, T)   -- schedule for the *NEXT* round
+//                                         (this round already ran; we use
+//                                         this round's max_count to predict
+//                                         whether next round has any work)
+//   args[3..6] = inverse  (T or 0, 1, 1) -- inverse for THIS round
+//   args[6..9] = apply    (ceil(max/wg), 1, T) -- apply for THIS round
 //
-// Both arg triples collapse to (0, *, *) when no subtask scheduled any pair,
-// so late rounds (where every subtask's bucket cursors are already exhausted)
-// turn into a no-op for the inverse and apply dispatches. At smaller rounds,
-// apply's X dim shrinks to ceil(actual_max / wg) instead of the worst-case
-// ceil(num_columns / wg), so we only launch as many workgroups as we need.
+// Why predict NEXT round's schedule from THIS round's max_count:
+//
+//   The schedule kernel only adds a pair for buckets whose cursor is still
+//   below row_end. Once a bucket's cursor reaches row_end it stays there
+//   (schedule never decrements). So the moment a round adds zero pairs
+//   (max_count == 0), it means every bucket on every subtask has run out
+//   of points — and that state is monotonic forever after.
+//
+//   So we mark schedule's NEXT-round X dim to 0 the first time we see
+//   max_count == 0. From then on schedule launches no workgroups; the
+//   per-round cost collapses from a full sched_x_groups × T dispatch to
+//   a near-zero indirect-X=0 pass. At N=2^18 with MAX_ROUNDS=64 and max
+//   bucket depth ~36, this elides ~28 rounds × ~0.65 ms of schedule per
+//   round = ~18 ms of late-round waste, plus shrinks the untimestamped
+//   gap by the same amount.
+//
+//   Round 0's schedule_args are pre-seeded by the host before the round
+//   loop (full size); from round 1 onward they're written by this kernel.
+//
+// All three pipelines (schedule / inverse / apply) read their arg triple
+// via dispatchWorkgroupsIndirect from this same buffer at the offset
+// indicated above.
 //
 // Single workgroup of 1 thread; runs once per round between schedule and
 // inverse. Negligible cost (one tiny dispatch + a T-element scan over
@@ -25,7 +46,8 @@ var<storage, read_write> dispatch_args: array<u32>;
 
 // params[0] = num_subtasks
 // params[1] = apply_workgroup_size
-// params[2..3] = unused
+// params[2] = sched_x_groups   (= ceil(num_columns / schedule_workgroup_size))
+// params[3] = unused
 @group(0) @binding(2)
 var<uniform> params: vec4<u32>;
 
@@ -34,6 +56,7 @@ var<uniform> params: vec4<u32>;
 fn main() {
     let num_subtasks = params[0];
     let apply_wg_size = params[1];
+    let sched_x_groups = params[2];
 
     var max_count: u32 = 0u;
     for (var i: u32 = 0u; i < num_subtasks; i = i + 1u) {
@@ -42,17 +65,25 @@ fn main() {
             max_count = n;
         }
     }
+    let any_work = max_count > 0u;
 
-    // Inverse: T workgroups when any subtask has work, otherwise 0.
-    let inverse_x = select(0u, num_subtasks, max_count > 0u);
-    dispatch_args[0] = inverse_x;
+    // NEXT round's schedule: full sized when any work was added this
+    // round, zero otherwise. Once zero, stays zero (cursors are monotone).
+    let next_schedule_x = select(0u, sched_x_groups, any_work);
+    dispatch_args[0] = next_schedule_x;
     dispatch_args[1] = 1u;
-    dispatch_args[2] = 1u;
+    dispatch_args[2] = num_subtasks;
 
-    // Apply: ceil(max_count / wg) X-groups, T Z-groups. Naturally 0 when
-    // max_count == 0.
-    let apply_x = (max_count + apply_wg_size - 1u) / apply_wg_size;
-    dispatch_args[3] = apply_x;
+    // THIS round's inverse: T workgroups when any subtask has work.
+    let inverse_x = select(0u, num_subtasks, any_work);
+    dispatch_args[3] = inverse_x;
     dispatch_args[4] = 1u;
-    dispatch_args[5] = num_subtasks;
+    dispatch_args[5] = 1u;
+
+    // THIS round's apply: ceil(max_count / wg) X-groups, T Z-groups.
+    // Naturally 0 when max_count == 0.
+    let apply_x = (max_count + apply_wg_size - 1u) / apply_wg_size;
+    dispatch_args[6] = apply_x;
+    dispatch_args[7] = 1u;
+    dispatch_args[8] = num_subtasks;
 }
