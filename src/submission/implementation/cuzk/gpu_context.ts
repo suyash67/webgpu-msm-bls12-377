@@ -190,7 +190,11 @@ export class GpuContext {
    * (e.g. atomic counters, transpose count arrays). Buffers that are
    * fully overwritten by their first writer each call don't need a clear.
    */
-  acquirePersistentBuffer(cacheKey: string, size: number): GPUBuffer {
+  acquirePersistentBuffer(
+    cacheKey: string,
+    size: number,
+    extraUsage = 0,
+  ): GPUBuffer {
     const existing = this.persistentBuffers.get(cacheKey);
     if (existing && existing.size === size) {
       return existing;
@@ -203,7 +207,7 @@ export class GpuContext {
     }
     const buf = this.device.createBuffer({
       size,
-      usage: read_write_buffer_usage,
+      usage: read_write_buffer_usage | extraUsage,
     });
     this.persistentBuffers.set(cacheKey, buf);
     return buf;

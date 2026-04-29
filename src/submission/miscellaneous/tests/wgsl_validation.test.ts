@@ -168,6 +168,7 @@ const validateWgsl = (
     test("batch_affine sub-pipeline", () => {
       expectValid("bn254-ba-init", sm_bn254.gen_batch_affine_init_shader(WORKGROUP_SIZE));
       expectValid("bn254-ba-schedule", sm_bn254.gen_batch_affine_schedule_shader(WORKGROUP_SIZE));
+      expectValid("bn254-ba-dispatch-args", sm_bn254.gen_batch_affine_dispatch_args_shader());
       expectValid("bn254-ba-apply-scatter", sm_bn254.gen_batch_affine_apply_scatter_shader(WORKGROUP_SIZE));
       expectValid("bn254-ba-inverse-parallel", sm_bn254.gen_batch_inverse_parallel_shader());
       expectValid("bn254-ba-finalize-collect", sm_bn254.gen_batch_affine_finalize_collect_shader(WORKGROUP_SIZE, NUM_COLUMNS));

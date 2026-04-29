@@ -243,6 +243,34 @@ export const execute_pipeline = async (
   passEncoder.end();
 };
 
+// Indirect-dispatch variant of execute_pipeline. Reads the (x, y, z)
+// workgroup counts from `indirectBuffer` at byte `indirectOffset` (must
+// be 4-byte aligned and point to three consecutive u32s). The buffer
+// must have been allocated with GPUBufferUsage.INDIRECT in addition to
+// the usual storage flags.
+//
+// No zero-dim guard: indirect dispatch with x/y/z = 0 is well-defined
+// in WebGPU (it launches no workgroups, a no-op). The whole point of
+// using indirect here is to let GPU-computed counts naturally elide
+// rounds where no pairs were scheduled.
+export const execute_pipeline_indirect = (
+  commandEncoder: GPUCommandEncoder,
+  computePipeline: GPUComputePipeline,
+  bindGroup: GPUBindGroup,
+  indirectBuffer: GPUBuffer,
+  indirectOffset: number,
+  timestampWrites?: GPUComputePassTimestampWrites,
+) => {
+  const descriptor: GPUComputePassDescriptor = timestampWrites
+    ? { timestampWrites }
+    : {};
+  const passEncoder = commandEncoder.beginComputePass(descriptor);
+  passEncoder.setPipeline(computePipeline);
+  passEncoder.setBindGroup(0, bindGroup);
+  passEncoder.dispatchWorkgroupsIndirect(indirectBuffer, indirectOffset);
+  passEncoder.end();
+};
+
 /**
  * Per-command-encoder GPU timestamp profiler.
  *

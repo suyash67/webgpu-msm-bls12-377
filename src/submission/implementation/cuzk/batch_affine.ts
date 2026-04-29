@@ -31,6 +31,7 @@ import { ShaderManager } from "./shader_manager";
 import {
   create_bind_group_layout,
   execute_pipeline,
+  execute_pipeline_indirect,
 } from "./gpu";
 
 const numbers_to_u8s = (values: number[]): Uint8Array => {
@@ -166,6 +167,29 @@ export const smvp_batch_affine_gpu = async (
   const pair_target_meta_sb = acquire_ws("pair_target_meta", pool_capacity * 8); // vec2<u32>
   // Per-subtask atomic counters. cleared between rounds.
   const pair_counter_sb = acquire_ws("pair_counter", num_subtasks * 4);
+  // Indirect-dispatch arg buffer. Layout: 6 u32s (24 B):
+  //   args[0..3] = inverse (X, Y, Z)
+  //   args[3..6] = apply  (X, Y, Z)
+  // Filled by the dispatch_args kernel each round; read by the inverse
+  // and apply dispatches via dispatchWorkgroupsIndirect. Needs INDIRECT
+  // usage in addition to the standard storage flags.
+  let dispatch_args_sb: GPUBuffer;
+  if (context !== undefined) {
+    dispatch_args_sb = context.acquirePersistentBuffer(
+      `${ws_key}:dispatch_args`,
+      24,
+      GPUBufferUsage.INDIRECT,
+    );
+  } else {
+    dispatch_args_sb = device.createBuffer({
+      size: 24,
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_SRC |
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.INDIRECT,
+    });
+  }
   // Pre-filled count buffer for the finalize batch_inverse. T entries,
   // each set to half_num_columns — every workgroup processes its own
   // h-element slice. Inverse kernel reads count_buf[wid.x] for the
@@ -211,6 +235,8 @@ export const smvp_batch_affine_gpu = async (
   const schedule_shader = shaderManager.gen_batch_affine_schedule_shader(
     schedule_workgroup_size,
   );
+  const dispatch_args_shader =
+    shaderManager.gen_batch_affine_dispatch_args_shader();
   // Parallel two-level-scan batch inverse — single workgroup of 64
   // threads cooperating, replaces the previous single-threaded variant
   // that contributed ~3.9 s of serial GPU work per MSM at N=2^16.
@@ -328,6 +354,18 @@ export const smvp_batch_affine_gpu = async (
     `bn254:batch_affine_apply:xsubtask-v1:${num_columns}:${input_size}`,
   );
 
+  const dispatch_args_pipe = await compile_pipeline_for(
+    device,
+    [
+      "storage",  // 0 count_buf (atomic, atomicLoad; T entries)
+      "storage",  // 1 dispatch_args (6 u32s)
+      "uniform",  // 2 params
+    ],
+    dispatch_args_shader,
+    context,
+    `bn254:batch_affine_dispatch_args:v1:${num_subtasks}:${apply_workgroup_size}`,
+  );
+
   const finalize_collect_pipe = await compile_pipeline_for(
     device,
     [
@@ -405,6 +443,12 @@ export const smvp_batch_affine_gpu = async (
   const apply_ub = acquire_ub(
     "apply_ub",
     numbers_to_u8s([num_columns, input_size, 0, 0]),
+  );
+
+  // Dispatch-args kernel uniform: (num_subtasks, apply_workgroup_size, 0, 0).
+  const dispatch_args_ub = acquire_ub(
+    "dispatch_args_ub",
+    numbers_to_u8s([num_subtasks, apply_workgroup_size, 0, 0]),
   );
 
   // Inverse: per-workgroup slice stride. Two clients with different
@@ -505,6 +549,12 @@ export const smvp_batch_affine_gpu = async (
     pair_counter_sb,
     apply_ub,
   ]);
+
+  const dispatch_args_bg = acquire_bg(
+    "dispatch_args_bg",
+    dispatch_args_pipe.layout,
+    [pair_counter_sb, dispatch_args_sb, dispatch_args_ub],
+  );
 
   // Single bind groups for collect and apply — finalize runs as one
   // dispatch over T·h threads (z=num_subtasks). The inverse pass
@@ -619,9 +669,8 @@ export const smvp_batch_affine_gpu = async (
     else MAX_ROUNDS = 64;
   }
   const sched_x_groups = Math.ceil(num_columns / schedule_workgroup_size);
-  const apply_x_groups = Math.ceil(
-    MAX_PAIRS_PER_SUBTASK / apply_workgroup_size,
-  );
+  // apply's X dim is computed on the GPU each round (in the
+  // dispatch_args kernel) — the apply pass uses dispatchWorkgroupsIndirect.
   const counter_clear_bytes = num_subtasks * 4;
 
   for (let round = 0; round < MAX_ROUNDS; round++) {
@@ -644,26 +693,43 @@ export const smvp_batch_affine_gpu = async (
       sample_round ? profiler?.stage(`ba_schedule[r=${round}]`) : undefined,
     );
 
-    // 2b. Batch inverse — T workgroups in parallel, each inverts its
-    // subtask's pair_delta slice (count_buf[k] = pair_counter[k]).
+    // 2b. Compute indirect-dispatch args from pair_counter. Single
+    // workgroup of one thread; reads the per-subtask atomic counts
+    // schedule just wrote and emits (X, Y, Z) triples for inverse and
+    // apply into dispatch_args_sb. Lets the next two passes skip empty
+    // rounds entirely and shrink with the actual max pair count.
     await execute_pipeline(
+      commandEncoder,
+      dispatch_args_pipe.pipeline,
+      dispatch_args_bg,
+      1,
+      1,
+      1,
+      sample_round
+        ? profiler?.stage(`ba_dispatch_args[r=${round}]`)
+        : undefined,
+    );
+
+    // 2c. Batch inverse — INDIRECT. T workgroups when any subtask has
+    // pairs, 0 otherwise. Each workgroup inverts its subtask's
+    // pair_delta slice (count_buf[k] = pair_counter[k]).
+    execute_pipeline_indirect(
       commandEncoder,
       inverse_pipe.pipeline,
       inverse_bg,
-      num_subtasks,
-      1,
-      1,
+      dispatch_args_sb,
+      0,
       sample_round ? profiler?.stage(`ba_inverse[r=${round}]`) : undefined,
     );
 
-    // 2c. Apply scatter — all T subtasks in one dispatch (z=T).
-    await execute_pipeline(
+    // 2d. Apply scatter — INDIRECT. (ceil(max/wg), 1, T) workgroups,
+    // 0 when no subtask scheduled any pair.
+    execute_pipeline_indirect(
       commandEncoder,
       apply_pipe.pipeline,
       apply_bg,
-      apply_x_groups,
-      1,
-      num_subtasks,
+      dispatch_args_sb,
+      12,
       sample_round ? profiler?.stage(`ba_apply[r=${round}]`) : undefined,
     );
   }

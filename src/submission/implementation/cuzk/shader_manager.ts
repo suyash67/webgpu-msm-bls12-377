@@ -24,6 +24,7 @@ import batch_affine_apply_shader from "../wgsl/cuzk/batch_affine_apply.template.
 import batch_affine_apply_scatter_shader from "../wgsl/cuzk/batch_affine_apply_scatter.template.wgsl";
 import batch_affine_init_shader from "../wgsl/cuzk/batch_affine_init.template.wgsl";
 import batch_affine_schedule_shader from "../wgsl/cuzk/batch_affine_schedule.template.wgsl";
+import batch_affine_dispatch_args_shader from "../wgsl/cuzk/batch_affine_dispatch_args.template.wgsl";
 import batch_affine_finalize_shader from "../wgsl/cuzk/batch_affine_finalize.template.wgsl";
 import batch_affine_finalize_collect_shader from "../wgsl/cuzk/batch_affine_finalize_collect.template.wgsl";
 import batch_affine_finalize_apply_shader from "../wgsl/cuzk/batch_affine_finalize_apply.template.wgsl";
@@ -445,6 +446,20 @@ export class ShaderManager {
         structs,
       },
     );
+  }
+
+  // Per-round indirect-dispatch arg writer. Reads pair_counter (the
+  // schedule kernel's per-subtask atomics) and emits two
+  // dispatchWorkgroupsIndirect arg triples — one for the inverse pass
+  // (T workgroups, gated on max>0) and one for the apply pass
+  // (X = ceil(max/wg), Z = T). Lets the inverse and apply dispatches
+  // skip empty rounds entirely and shrink with the active pair count
+  // at small N / late rounds.
+  //
+  // No partials: this kernel does no field arithmetic, just u32
+  // arithmetic over the count buffer.
+  public gen_batch_affine_dispatch_args_shader(): string {
+    return mustache.render(batch_affine_dispatch_args_shader, {}, {});
   }
 
   // Per-round scheduler for the batch-affine pipeline. One thread per
