@@ -102,6 +102,16 @@ const ALGOS: AlgoSpec[] = [
 
 const SIZES: SizeExp[] = [16, 17, 18, 19, 20];
 
+const RUN_COUNTS = [5, 10, 20, 50] as const;
+type RunCount = (typeof RUN_COUNTS)[number];
+
+// Per-cell wall-clock budget for the timed loop (excludes warm-up and any
+// per-algo setup like SRS precompute). Once a timed run finishes and
+// elapsed > this, we stop and report whatever we have. Noble at 2^16
+// regularly exceeds 20s on its own; that's fine — the cap is best-effort,
+// applied between runs, not mid-run.
+const TIME_BUDGET_MS = 20_000;
+
 type CellState =
   | { status: "idle" }
   | { status: "running"; phase: string }
@@ -294,6 +304,7 @@ const eqAffine = (
 async function runCell(
   algo: AlgoSpec,
   size: SizeExp,
+  runCount: RunCount,
   onPhase: (phase: string) => void,
 ): Promise<CellState> {
   if (!algo.sizes.includes(size)) return { status: "skipped" };
@@ -304,6 +315,10 @@ async function runCell(
   } catch (e) {
     return { status: "error", message: `fixture: ${e}` };
   }
+
+  // Noble keeps its single-run protocol regardless of the slider — it's a
+  // JS reference, not a contender, and a single run already takes ~30s.
+  const targetRuns = algo.id === "noble" ? 1 : runCount;
 
   try {
     if (algo.id === "this") {
@@ -326,17 +341,22 @@ async function runCell(
           );
           const runs: number[] = [];
           let last: { x: bigint; y: bigint } | null = null;
-          for (let i = 0; i < algo.timedRuns; i++) {
-            onPhase(`run ${i + 1}/${algo.timedRuns}`);
+          const budgetStart = performance.now();
+          for (let i = 0; i < targetRuns; i++) {
+            onPhase(`run ${i + 1}/${targetRuns}`);
             const t0 = performance.now();
+            // Enable profiling on the first run only — gives one
+            // [gpu-profile]/[cpu-phases] dump per cell click without
+            // spamming the console for every iteration.
             last = await compute_bn254_msm_batch_affine(
               ctx,
               cached,
               fixture.bufferScalars,
-              false,
+              i === 0,
             );
             const t1 = performance.now();
             runs.push(t1 - t0);
+            if (t1 - budgetStart > TIME_BUDGET_MS) break;
           }
           return {
             status: "done",
@@ -387,12 +407,14 @@ async function runCell(
     await fn(fixture.bufferPoints, fixture.bufferScalars);
     const runs: number[] = [];
     let last: { x: bigint; y: bigint } | null = null;
-    for (let i = 0; i < algo.timedRuns; i++) {
-      onPhase(`run ${i + 1}/${algo.timedRuns}`);
+    const budgetStart = performance.now();
+    for (let i = 0; i < targetRuns; i++) {
+      onPhase(`run ${i + 1}/${targetRuns}`);
       const t0 = performance.now();
       last = await fn(fixture.bufferPoints, fixture.bufferScalars);
       const t1 = performance.now();
       runs.push(t1 - t0);
+      if (t1 - budgetStart > TIME_BUDGET_MS) break;
     }
     return {
       status: "done",
@@ -465,6 +487,7 @@ export const Bn254Grid: React.FC = () => {
     return blankGrid();
   });
   const [busy, setBusy] = useState<string | null>(null);
+  const [runCount, setRunCount] = useState<RunCount>(5);
   const [srs, setSrs] = useState<SrsState>(() =>
     loadedSrs
       ? {
@@ -525,7 +548,7 @@ export const Bn254Grid: React.FC = () => {
           continue;
         }
         setCell(algoId, s, { status: "running", phase: "queued" });
-        const result = await runCell(algo, s, (phase) =>
+        const result = await runCell(algo, s, runCount, (phase) =>
           setCell(algoId, s, { status: "running", phase }),
         );
         setCell(algoId, s, result);
@@ -545,7 +568,7 @@ export const Bn254Grid: React.FC = () => {
           continue;
         }
         setCell(algo.id, size, { status: "running", phase: "queued" });
-        const result = await runCell(algo, size, (phase) =>
+        const result = await runCell(algo, size, runCount, (phase) =>
           setCell(algo.id, size, { status: "running", phase }),
         );
         setCell(algo.id, size, result);
@@ -566,7 +589,7 @@ export const Bn254Grid: React.FC = () => {
             continue;
           }
           setCell(algo.id, s, { status: "running", phase: "queued" });
-          const result = await runCell(algo, s, (phase) =>
+          const result = await runCell(algo, s, runCount, (phase) =>
             setCell(algo.id, s, { status: "running", phase }),
           );
           setCell(algo.id, s, result);
@@ -623,7 +646,7 @@ export const Bn254Grid: React.FC = () => {
     <div className="px-6 py-4">
       <SrsPanel srs={srs} onLoad={loadSrs} />
 
-      <div className="flex items-center gap-3 mb-4">
+      <div className="flex items-center gap-3 mb-2 flex-wrap">
         <button
           onClick={runAll}
           disabled={busy !== null || !ready}
@@ -638,11 +661,32 @@ export const Bn254Grid: React.FC = () => {
         >
           Clear
         </button>
-        <div className="text-[#F2EEE1]/50 text-sm ml-2">
-          {ready
-            ? "Click a column to run that algorithm across all sizes · click a row to run all algorithms at that size"
-            : "Load the SRS above to enable benchmark buttons"}
+        <div className="flex items-center gap-2 ml-2">
+          <span className="text-[#F2EEE1]/60 text-xs uppercase tracking-wider">
+            Runs
+          </span>
+          <div className="inline-flex rounded-lg border border-[#5C1C4C]/50 bg-[#2E0700]/60 overflow-hidden">
+            {RUN_COUNTS.map((n) => (
+              <button
+                key={n}
+                onClick={() => setRunCount(n)}
+                disabled={busy !== null}
+                className={`px-3 py-1.5 text-sm font-mono transition disabled:opacity-40 disabled:cursor-not-allowed ${
+                  runCount === n
+                    ? "bg-[#D4FF28] text-[#2E0700] font-bold"
+                    : "text-[#F2EEE1]/75 hover:bg-[#5C1C4C]/40"
+                }`}
+              >
+                {n}
+              </button>
+            ))}
+          </div>
         </div>
+      </div>
+      <div className="text-[#F2EEE1]/50 text-xs mb-4">
+        {ready
+          ? `Click a column for one algorithm × all sizes, or a row for all algorithms × one size. 1 warm-up + N timed runs per cell, median reported. Each cell capped at ${TIME_BUDGET_MS / 1000}s — slow cells (large N, more runs) finish fewer iterations than requested.`
+          : "Load the SRS above to enable benchmark buttons"}
       </div>
 
       <div className="overflow-x-auto rounded-xl border border-[#5C1C4C]/40 bg-[#2E0700]/60 backdrop-blur shadow-2xl shadow-black/40">
@@ -839,9 +883,16 @@ const CellView: React.FC<CellViewProps> = ({ cell, isOurs, bbMtMs }) => {
           {cell.correct ? "✓" : "✗"}
         </div>
       </div>
-      {cell.runsMs.length > 1 && (
+      {cell.runsMs.length > 1 && cell.runsMs.length <= 5 && (
         <div className="text-[10px] text-[#F2EEE1]/50 font-mono">
           [{cell.runsMs.map((m) => m.toFixed(0)).join(", ")}]
+        </div>
+      )}
+      {cell.runsMs.length > 5 && (
+        <div className="text-[10px] text-[#F2EEE1]/50 font-mono">
+          n={cell.runsMs.length} · min/max{" "}
+          {Math.min(...cell.runsMs).toFixed(0)}/
+          {Math.max(...cell.runsMs).toFixed(0)} ms
         </div>
       )}
       {speedup !== null && (

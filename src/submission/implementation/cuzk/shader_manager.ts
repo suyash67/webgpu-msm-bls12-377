@@ -228,6 +228,12 @@ export class ShaderManager {
     num_columns: number,
     scalar_bit_length_override?: number,
     scalar_byte_length_override?: number,
+    // When true, the kernel additionally atomicAdds into the
+    // per-subtask column-counter buffer (binding 3). Lets the host
+    // skip the standalone transpose_count dispatch — saves ~3 ms at
+    // N=2^16 by eliminating one full pass over scalar_chunks_sb.
+    // Caller MUST zero col_ptr before this kernel runs.
+    count_into_col_ptr = false,
   ): string {
     const scalar_byte_length =
       scalar_byte_length_override ?? this.curveConfig.scalarByteLength;
@@ -260,6 +266,7 @@ export class ShaderManager {
         scalar_bitlength: scalar_bit_length,
         use_top_chunk_override,
         num_16_bit_words_per_coord,
+        count_into_col_ptr,
         recompile: this.recompile,
       },
       {
@@ -638,6 +645,16 @@ export class ShaderManager {
       bench_memory_only?: boolean;
       bench_no_store?: boolean;
     } = {},
+    // When true, replaces the FIRST add (m += b) with the
+    // collision-check-free `add_points_no_collision`. m and b are
+    // different bucket sums, so collision probability is ~2/q ≈ 2^-253.
+    // The second add (g += m) keeps the safe path because iter-0 hits
+    // the m_new == g case when b is identity. Saves ~2-3 ms at N=2^16
+    // by skipping two bigint_eq calls per add and the warp-divergent
+    // collision branch. Uses GENERAL no_collision (already exercised
+    // by stage_2's double_and_add); does NOT use mixed_no_collision
+    // which is independently broken on Tint/Metal.
+    safe_first_add_no_collision = false,
   ) {
     // BN254 BPR is a fork of the BLS12-377 one. The BN254 fork uses
     // short-Weierstrass Jacobian with an inline add-2007-bl in stage_2 and
@@ -703,6 +720,7 @@ export class ShaderManager {
         capture_debug,
         assume_affine_buckets,
         mixed_safe_buckets,
+        safe_first_add_no_collision,
         bench_null,
         bench_compute_only,
         bench_memory_only,

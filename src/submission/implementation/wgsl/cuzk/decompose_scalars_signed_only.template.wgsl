@@ -11,6 +11,15 @@
 // Mirrors lines 88–129 of
 // `convert_point_coords_and_decompose_scalars.template.wgsl` verbatim
 // so downstream stages see byte-identical inputs.
+//
+// Optional fused count: when `count_into_col_ptr` is true, the kernel
+// also atomicAdds into the per-subtask column-counter buffer (the same
+// `all_csc_col_ptr` layout that the parallel transpose's count phase
+// produces). This lets the orchestrator skip the separate
+// transpose_count dispatch and saves one full pass over
+// `scalar_chunks_sb` (~2 MB read + ~2 MB col_ptr atomic writes at
+// N=2^16). Caller must zero `col_ptr` before this kernel runs and
+// must NOT also dispatch transpose_count.
 
 {{ > extract_word_from_bytes_le_funcs }}
 
@@ -23,8 +32,16 @@ var<storage, read_write> chunks: array<u32>;
 @group(0) @binding(2)
 var<uniform> input_size: u32;
 
+{{#count_into_col_ptr}}
+@group(0) @binding(3)
+var<storage, read_write> col_ptr: array<atomic<u32>>;
+{{/count_into_col_ptr}}
+
 const NUM_SUBTASKS = {{ num_subtasks }}u;
 const CHUNK_SIZE = {{ chunk_size }}u;
+{{#count_into_col_ptr}}
+const NUM_COLUMNS = {{ num_columns }}u;
+{{/count_into_col_ptr}}
 
 @compute
 @workgroup_size({{ workgroup_size }})
@@ -76,7 +93,18 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     for (var i = 0u; i < NUM_SUBTASKS; i++) {
         let offset = i * INPUT_SIZE;
-        chunks[id + offset] = u32(signed_slices[i]) + s;
+        let c = u32(signed_slices[i]) + s;
+        chunks[id + offset] = c;
+{{#count_into_col_ptr}}
+        // Fused-count path: atomically increment the column counter
+        // for (subtask=i, col=c). Layout matches transpose_count's
+        // output: `col_ptr[i * (NUM_COLUMNS + 1) + c + 1]`. The +1
+        // offset is the standard CSR convention (slot 0 holds 0; the
+        // prefix-sum scan turns slot k+1 into the start of column k).
+{{/count_into_col_ptr}}
+{{#count_into_col_ptr}}
+        atomicAdd(&col_ptr[i * (NUM_COLUMNS + 1u) + c + 1u], 1u);
+{{/count_into_col_ptr}}
     }
 
     {{{ recompile }}}

@@ -168,3 +168,141 @@ describe("WGSL batch_inverse transcription", () => {
 // but Jest can't import .wgsl files (only webpack has the loader).
 // Render-time errors surface in the browser when the shader is
 // actually compiled in step 3.
+
+// ---- transcribed from batch_inverse_parallel.template.wgsl ----
+//
+// Faithful CPU mirror of the two-level workgroup-parallel batch
+// inverse. Mirrors the kernel exactly: TPB threads, per-thread chunk
+// of bs = ceil(n / TPB) elements, Hillis-Steele forward+backward scans
+// over the TPB block_totals, then per-thread back-walk.
+//
+// The Phase D math is the optimized version: setup costs 2 muls per
+// thread to derive inv(block_total[tid]), then the back-walk is the
+// standard 2 muls/element batch inverse on the per-block prefix array
+// — block_excl_prefix cancels algebraically within a block.
+const TPB_SIM = 64;
+const batchInverseTwoLevelTranscribed = (inputs: bigint[]): bigint[] => {
+  const n = inputs.length;
+  if (n === 0) return [];
+  const mul = bn254BaseField.mul.bind(bn254BaseField);
+  const R = 1n; // multiplicative identity (Montgomery R is 1 in native form)
+  const bs = Math.ceil(n / TPB_SIM);
+
+  // Phase A: per-thread inclusive prefix product over the chunk.
+  const prefix: bigint[] = new Array(n);
+  const block_total: bigint[] = new Array(TPB_SIM).fill(R);
+  for (let tid = 0; tid < TPB_SIM; tid++) {
+    const chunk_start = tid * bs;
+    if (chunk_start >= n) continue;
+    const chunk_end = Math.min(chunk_start + bs, n);
+    let acc = inputs[chunk_start];
+    prefix[chunk_start] = acc;
+    for (let k = chunk_start + 1; k < chunk_end; k++) {
+      acc = mul(acc, inputs[k]);
+      prefix[k] = acc;
+    }
+    block_total[tid] = acc;
+  }
+
+  // Phase B: forward and backward inclusive scans on block_totals.
+  const wg_fwd: bigint[] = block_total.slice();
+  const wg_bwd: bigint[] = block_total.slice();
+  for (let stride = 1; stride < TPB_SIM; stride *= 2) {
+    const next_fwd: bigint[] = wg_fwd.slice();
+    const next_bwd: bigint[] = wg_bwd.slice();
+    for (let tid = 0; tid < TPB_SIM; tid++) {
+      if (tid >= stride) {
+        next_fwd[tid] = mul(wg_fwd[tid - stride], wg_fwd[tid]);
+      }
+      if (tid + stride < TPB_SIM) {
+        next_bwd[tid] = mul(wg_bwd[tid], wg_bwd[tid + stride]);
+      }
+    }
+    for (let tid = 0; tid < TPB_SIM; tid++) {
+      wg_fwd[tid] = next_fwd[tid];
+      wg_bwd[tid] = next_bwd[tid];
+    }
+  }
+
+  // Phase C: invert global total.
+  const inv_global = frInv(wg_fwd[TPB_SIM - 1]);
+
+  // Phase D: per-thread back-walk using the optimized 2-mul/element
+  // formulation. Setup: derive inv(block_total[tid]) from inv_global
+  // and the workgroup scans (2 muls). Then run the standard backward
+  // batch inverse over the per-block prefix array.
+  const outputs: bigint[] = new Array(n);
+  for (let tid = 0; tid < TPB_SIM; tid++) {
+    const chunk_start = tid * bs;
+    if (chunk_start >= n) continue;
+    const chunk_end = Math.min(chunk_start + bs, n);
+    const block_excl_prefix = tid > 0 ? wg_fwd[tid - 1] : R;
+    const block_excl_suffix = tid + 1 < TPB_SIM ? wg_bwd[tid + 1] : R;
+    // inv_acc = inv(block_total[tid]) = inv(prefix_in_block[chunk_end-1])
+    let inv_acc = mul(mul(inv_global, block_excl_prefix), block_excl_suffix);
+    for (let k = chunk_end - 1; k >= chunk_start; k--) {
+      if (k > chunk_start) {
+        outputs[k] = mul(inv_acc, prefix[k - 1]);
+        inv_acc = mul(inv_acc, inputs[k]);
+      } else {
+        outputs[k] = inv_acc;
+      }
+    }
+  }
+  return outputs;
+};
+
+describe("WGSL batch_inverse_parallel (two-level scan) transcription", () => {
+  test("length-1 input matches modInverse", () => {
+    const inputs = [seedScalar(42)];
+    const got = batchInverseTwoLevelTranscribed(inputs);
+    expect(got[0]).toBe(modInverse(inputs[0]));
+  });
+
+  test("length matches single-thread reference (length-10)", () => {
+    const inputs: bigint[] = [];
+    for (let i = 1; i <= 10; i++) inputs.push(seedScalar(i));
+    expect(batchInverseTwoLevelTranscribed(inputs)).toEqual(batchInverse(inputs));
+  });
+
+  test("length-63 (less than TPB)", () => {
+    const inputs: bigint[] = [];
+    for (let i = 1; i <= 63; i++) inputs.push(seedScalar(i));
+    expect(batchInverseTwoLevelTranscribed(inputs)).toEqual(batchInverse(inputs));
+  });
+
+  test("length-64 (exactly TPB)", () => {
+    const inputs: bigint[] = [];
+    for (let i = 1; i <= 64; i++) inputs.push(seedScalar(i));
+    expect(batchInverseTwoLevelTranscribed(inputs)).toEqual(batchInverse(inputs));
+  });
+
+  test("length-256 (4 elements per thread)", () => {
+    const inputs: bigint[] = [];
+    for (let i = 1; i <= 256; i++) inputs.push(seedScalar(i));
+    expect(batchInverseTwoLevelTranscribed(inputs)).toEqual(batchInverse(inputs));
+  });
+
+  test("length-4096 (realistic round-1 batch)", () => {
+    const inputs: bigint[] = [];
+    for (let i = 1; i <= 4096; i++) inputs.push(seedScalar(i));
+    expect(batchInverseTwoLevelTranscribed(inputs)).toEqual(batchInverse(inputs));
+  }, 30_000);
+
+  test("non-multiple length (last thread has shorter chunk)", () => {
+    // bs = ceil(255/64) = 4, last thread handles 255 - 63*4 = 3 elements.
+    const inputs: bigint[] = [];
+    for (let i = 1; i <= 255; i++) inputs.push(seedScalar(i));
+    expect(batchInverseTwoLevelTranscribed(inputs)).toEqual(batchInverse(inputs));
+  });
+
+  test("each output is the multiplicative inverse of its input", () => {
+    // Algebraic invariant — independent of any reference implementation.
+    const inputs: bigint[] = [];
+    for (let i = 1; i <= 200; i++) inputs.push(seedScalar(i));
+    const outputs = batchInverseTwoLevelTranscribed(inputs);
+    for (let i = 0; i < inputs.length; i++) {
+      expect(bn254BaseField.mul(inputs[i], outputs[i])).toBe(BigInt(1));
+    }
+  });
+});

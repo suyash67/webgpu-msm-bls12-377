@@ -405,6 +405,37 @@ fn stage_1(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
 {{/bench_memory_only}}
 {{^bench_memory_only}}
+{{#safe_first_add_no_collision}}
+    // Production path with `add_points_no_collision` for the first add.
+    //
+    // The `m = m + b` site is collision-free with overwhelming probability:
+    // m is the running sum so far, b is a fresh bucket sum from a DIFFERENT
+    // bucket index. For random scalars the chance that two distinct bucket
+    // sums share the same X coordinate is ~2/q ≈ 2^-253 — negligible. So
+    // the bigint_eq collision branch in the legacy add_points never fires
+    // here, and dropping it saves the two ~20-op bigint_eq checks per call
+    // (and the warp-divergent fallback path) without any loss of correctness
+    // for non-adversarial inputs.
+    //
+    // The second add `g = g + m` is NOT switched. In iter 0, g equals the
+    // initial m, and if b0 is identity (~25% of buckets at chunk_size=15
+    // N=2^16) then m_new == g — the collision case the safe `add_points`
+    // routes to `double_point`. We can't drop the check there.
+    //
+    // Uses the GENERAL `add_points_no_collision` (already exercised by
+    // stage_2's `double_and_add`), NOT `add_points_mixed_no_collision`.
+    // The mixed variant has been independently shown to trigger Tint
+    // codegen issues in this codebase (see feedback_bpr_mixed_safe_broken).
+    for (var i = 0u; i < buckets_per_thread - 1u; i ++) {
+        let idx = (num_threads_per_subtask - (thread_id % num_threads_per_subtask)) *
+                  buckets_per_thread - 1u - i;
+        let bi = offset + idx;
+        let b = load_bucket_sum(bi);
+        m = add_points_no_collision(m, b);
+        g = add_points(g, m);
+    }
+{{/safe_first_add_no_collision}}
+{{^safe_first_add_no_collision}}
     // Production legacy path.
     for (var i = 0u; i < buckets_per_thread - 1u; i ++) {
         let idx = (num_threads_per_subtask - (thread_id % num_threads_per_subtask)) *
@@ -414,6 +445,7 @@ fn stage_1(@builtin(global_invocation_id) global_id: vec3<u32>) {
         m = add_points(m, b);
         g = add_points(g, m);
     }
+{{/safe_first_add_no_collision}}
 {{/bench_memory_only}}
 {{/bench_compute_only}}
 {{/bench_null}}

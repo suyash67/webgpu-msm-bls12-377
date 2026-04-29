@@ -594,7 +594,23 @@ const compute_curve_msm = async (
   const cpu_timer = new CpuTimer(log_result);
   cpu_timer.mark("setup_begin");
 
-  const chunk_size = input_size >= 65536 ? 16 : 4;
+  // Adaptive chunk_size policy. BPR-1 cost scales with T·B = (λ/c)·2^(c-1),
+  // where λ = scalar bit length. Setting d/dc [T·B] = 0 gives c ≈ λ/ln 2 ≈ 36
+  // in the limit, but topmost-chunk skew (Fr ≈ 2^253.77) and SMVP work
+  // n·T = n·λ/c push the optimum down. Empirically c=15 cuts T·B by 1.88×
+  // (16·32768 → 17·16384) at near-zero SMVP penalty and identical top-chunk
+  // density (top chunk uses 14 bits in either case), so it dominates c=16
+  // across N=2^16..2^20.
+  //
+  // For BN254 (λ=254) the chunk_size c=15 gives T=17 instead of 16, which
+  // requires the BPR dispatch to handle T not divisible by 16 — see the
+  // `num_subtasks_per_bpr_1 = num_subtasks` change below. GLV (λ=128) keeps
+  // c=16 because c=15 would give T=9 with a heavy top-chunk-skew penalty.
+  // chunk_size=4 still applies for inputs below the GPU-amortisation
+  // threshold.
+  const using_glv = glv_override !== undefined;
+  const chunk_size =
+    input_size >= 65536 ? (using_glv ? 16 : 15) : 4;
 
   // When a persistent context is supplied, reuse its ShaderManager cache
   // (template Mustache substitution is deterministic per config) and its
@@ -658,12 +674,34 @@ const compute_curve_msm = async (
   let point_y_sb: GPUBuffer;
   let scalar_chunks_sb: GPUBuffer;
 
+  // Fused decompose+count buffer: when the warm path is taken AND we
+  // have a persistent context, the decompose kernel atomicAdds into
+  // this same col_ptr buffer that transpose_gpu_parallel would have
+  // populated separately. Saves one full scalar_chunks pass + one
+  // dispatch.
+  let fused_col_ptr_sb: GPUBuffer | undefined;
+  const can_fuse_count =
+    cached_bases !== undefined &&
+    context !== undefined &&
+    curveConfig.id === "bn254";
+
   if (cached_bases) {
     // Warm path: points are already Montgomery-form on the GPU. Only do
     // scalar decomposition.
     cpu_timer.mark("convert_host_begin");
     point_x_sb = cached_bases.point_x_sb;
     point_y_sb = cached_bases.point_y_sb;
+
+    if (can_fuse_count) {
+      const xpose_key = `${curveConfig.id}:xpose:${num_subtasks}:${num_columns}:${input_size}`;
+      fused_col_ptr_sb = context!.acquirePersistentBuffer(
+        `${xpose_key}:col_ptr`,
+        num_subtasks * (num_columns + 1) * 4,
+      );
+      // Decompose kernel atomicAdds into this — must start at zero.
+      commandEncoder.clearBuffer(fused_col_ptr_sb);
+    }
+
     scalar_chunks_sb = await decompose_scalars_only_gpu(
       shaderManager,
       workgroup.c_workgroup_size,
@@ -679,6 +717,7 @@ const compute_curve_msm = async (
       profiler.stage("decompose_scalars_only"),
       cpu_timer,
       context,
+      fused_col_ptr_sb,
     );
     cpu_timer.phaseFrom("convert_host_total", "convert_host_begin");
   } else {
@@ -731,9 +770,29 @@ const compute_curve_msm = async (
   // Buffers to  store the SMVP result (the bucket sum). They are overwritten per iteration
   const bucket_sum_coord_bytelength =
     (num_columns / 2) * num_words * 4 * num_subtasks;
-  const bucket_sum_x_sb = create_sb(device, bucket_sum_coord_bytelength);
-  const bucket_sum_y_sb = create_sb(device, bucket_sum_coord_bytelength);
-  const bucket_sum_z_sb = create_sb(device, bucket_sum_coord_bytelength);
+  // When a context is provided, pull the bucket-sum scratch from the
+  // persistent buffer cache. Same lifetime semantics as the workspace
+  // buffers in batch_affine.ts: same buffer reused across MSM calls,
+  // recreated only on size change. The MSM call sequence (SMVP →
+  // collect → finalize_apply / BPR) fully overwrites these on each
+  // call, so no clear is needed.
+  const ws_key = `bn254:msm:${num_subtasks}:${num_columns}:${num_words}:${input_size}`;
+  const acquire_msm_ws = (suffix: string, size: number): GPUBuffer =>
+    context !== undefined
+      ? context.acquirePersistentBuffer(`${ws_key}:${suffix}`, size)
+      : create_sb(device, size);
+  const bucket_sum_x_sb = acquire_msm_ws(
+    "bucket_sum_x",
+    bucket_sum_coord_bytelength,
+  );
+  const bucket_sum_y_sb = acquire_msm_ws(
+    "bucket_sum_y",
+    bucket_sum_coord_bytelength,
+  );
+  const bucket_sum_z_sb = acquire_msm_ws(
+    "bucket_sum_z",
+    bucket_sum_coord_bytelength,
+  );
 
   // Transpose. BN254 uses the three-phase parallel transpose (count + scan
   // + scatter); BLS12-377 stays on the serial-per-subtask path. The serial
@@ -762,7 +821,12 @@ const compute_curve_msm = async (
       context,
       curveConfig.id,
       chunk_size,
-      profiler.stage("transpose_count"),
+      // When fused_col_ptr_sb is set, decompose has already populated it
+      // — transpose skips its standalone count dispatch.
+      fused_col_ptr_sb,
+      fused_col_ptr_sb !== undefined
+        ? undefined
+        : profiler.stage("transpose_count"),
       profiler.stage("transpose_scan"),
       profiler.stage("transpose_scatter"),
     );
@@ -848,6 +912,12 @@ const compute_curve_msm = async (
       cpu_timer,
       context,
       profiler,
+      // External buffers (point_x/y from cached_bases, all_csc_* from
+      // persistent transpose, bucket_sum_* from persistent workspace)
+      // are all stable across calls when both `context` and
+      // `cached_bases` are present — that's the warm benchmark loop.
+      // Tells smvp_batch_affine_gpu it can cache its bind groups.
+      cached_bases !== undefined && context !== undefined,
     );
   } else {
     const smvp_shader = shaderManager.gen_smvp_shader(
@@ -907,16 +977,33 @@ const compute_curve_msm = async (
   // original code hard-coded 16 because the default BN254 pipeline uses
   // T=16 subtasks; the GLV path uses T=8, so we adapt to whatever
   // num_subtasks is.
-  const num_subtasks_per_bpr_1 = Math.min(16, num_subtasks);
+  // Dispatch ALL subtasks at once, regardless of T. The previous
+  // `Math.min(16, T)` policy was correct only for T ≤ 16 — at T > 16 it
+  // forced a second outer iteration with subtask_idx=16 that dispatched
+  // 16 workgroups for fewer remaining subtasks, writing past the end of
+  // bucket_sum_/g_points_ buffers (multiplier=17..31 with only T=17
+  // valid). Setting num_subtasks_per_bpr_1 = T eliminates the outer
+  // loop's wraparound bug AND keeps the simpler one-iteration dispatch
+  // that the warm-cached bind-group cache already assumes.
+  const num_subtasks_per_bpr_1 = num_subtasks;
   const b_num_x_workgroups = num_subtasks_per_bpr_1;
   const b_workgroup_size = 256;
 
   // Output of the parallel bucket points reduction (BPR) shader
   const g_points_coord_bytelength =
     num_subtasks * b_workgroup_size * num_words * 4;
-  const g_points_x_sb = create_sb(device, g_points_coord_bytelength);
-  const g_points_y_sb = create_sb(device, g_points_coord_bytelength);
-  const g_points_z_sb = create_sb(device, g_points_coord_bytelength);
+  const g_points_x_sb = acquire_msm_ws(
+    "g_points_x",
+    g_points_coord_bytelength,
+  );
+  const g_points_y_sb = acquire_msm_ws(
+    "g_points_y",
+    g_points_coord_bytelength,
+  );
+  const g_points_z_sb = acquire_msm_ws(
+    "g_points_z",
+    g_points_coord_bytelength,
+  );
 
   // Bucket points reduction (BPR) - stage 1
   // When debug_trace is requested, compile the BPR shader with the
@@ -944,12 +1031,28 @@ const compute_curve_msm = async (
   // roofline bench) flip between variants without touching this file.
   const bpr_assume_affine = bpr_inner_loop === "assume_affine";
   const bpr_mixed_safe = bpr_inner_loop === "mixed_safe";
+  // `safe_first_add_no_collision`: replaces only the FIRST add (m += b)
+  // in the legacy path with `add_points_no_collision` (general — same
+  // function used by stage_2's double_and_add). For batch-affine SMVP
+  // the buckets are different sums, so the collision case never fires.
+  // The second add (g += m) keeps full add_points because iter-0 has a
+  // genuine same-point case when b is identity.
+  //
+  // Default ON for the BN254 batch-affine path (cached_bases !== undef
+  // — i.e. the warm bench path). Saves ~2-3 ms per call by skipping
+  // the bigint_eq pair + the warp-divergent fallback. Disable by
+  // setting `bpr_inner_loop` to anything else.
+  const bpr_safe_first =
+    use_batch_affine_smvp &&
+    curveConfig.id === "bn254" &&
+    bpr_inner_loop === "legacy";
   const bpr_shader = shaderManager.gen_bpr_shader(
     b_workgroup_size,
     /* capture_debug */ !!debug_trace,
     /* assume_affine_buckets */ bpr_assume_affine,
     /* mixed_safe_buckets */ bpr_mixed_safe,
     /* bench_flags */ bpr_bench_flags,
+    /* safe_first_add_no_collision */ bpr_safe_first,
   );
   // Compact key derived from the bench flags. Forwarded into the bpr_1
   // and bpr_2 pipeline cache keys so each variant compiles its own
@@ -959,7 +1062,8 @@ const compute_curve_msm = async (
     (bpr_bench_flags.bench_null ? "n" : "") +
     (bpr_bench_flags.bench_compute_only ? "c" : "") +
     (bpr_bench_flags.bench_memory_only ? "m" : "") +
-    (bpr_bench_flags.bench_no_store ? "s" : "");
+    (bpr_bench_flags.bench_no_store ? "s" : "") +
+    (bpr_safe_first ? "f" : "");
   // 8 BigInts per thread × workgroup_size threads (subtask 0 only — the
   // diagnostic only inspects subtask 0). One BigInt = num_words u32s.
   const debug_capture_sb = debug_trace
@@ -1012,7 +1116,8 @@ const compute_curve_msm = async (
   }
 
   // Bucket points reduction (BPR) - stage 2
-  const num_subtasks_per_bpr_2 = Math.min(16, num_subtasks);
+  // Same as bpr_1: dispatch all T subtasks in one outer iter.
+  const num_subtasks_per_bpr_2 = num_subtasks;
   const b_2_num_x_workgroups = num_subtasks_per_bpr_2;
   for (let subtask_idx = 0; subtask_idx < num_subtasks; subtask_idx += num_subtasks_per_bpr_2) {
     await bpr_2(
@@ -1068,9 +1173,9 @@ const compute_curve_msm = async (
     // because BigInt array indexing in WGSL requires homogeneous element
     // type and the existing add_points API operates on BigInt fields.
     const sums_buf_size = (num_subtasks + 1) * num_words * 4;
-    gpu_horner_sums_x_sb = create_sb(device, sums_buf_size);
-    gpu_horner_sums_y_sb = create_sb(device, sums_buf_size);
-    gpu_horner_sums_z_sb = create_sb(device, sums_buf_size);
+    gpu_horner_sums_x_sb = acquire_msm_ws("gpu_horner_x", sums_buf_size);
+    gpu_horner_sums_y_sb = acquire_msm_ws("gpu_horner_y", sums_buf_size);
+    gpu_horner_sums_z_sb = acquire_msm_ws("gpu_horner_z", sums_buf_size);
 
     const horner_shader = shaderManager.gen_horner_reduce_shader(
       num_subtasks,
@@ -1095,26 +1200,39 @@ const compute_curve_msm = async (
       context,
       `bn254:subtask_reduce:v2-packed:T=${num_subtasks}:bwg=${b_workgroup_size}`,
     );
-    const horner_chain_pipe = await compile_pipeline_cached(
-      device,
-      horner_layout,
-      horner_shader,
-      "horner_chain",
-      context,
-      `bn254:horner_chain:v2-packed:T=${num_subtasks}:cs=${chunk_size}`,
-    );
-    const horner_bg = create_bind_group(
-      device,
-      subtask_reduce_pipe.bindGroupLayout,
-      [
-        g_points_x_sb,
-        g_points_y_sb,
-        g_points_z_sb,
-        gpu_horner_sums_x_sb,
-        gpu_horner_sums_y_sb,
-        gpu_horner_sums_z_sb,
-      ],
-    );
+    // horner_chain pipeline used to be compiled here but it's never
+    // dispatched (CPU walks the Horner chain — the serial 240-doubling
+    // chain is single-warp-bound on the GPU at ~14 ms but cheap on CPU
+    // at ~250 µs). Skipping the compile saves first-run cost.
+    // Cache horner bind group: all buffers are persistent on the warm
+    // path (g_points_* and gpu_horner_sums_* both come from
+    // acquire_msm_ws above). Local non-undefined refs satisfy TS's
+    // narrow-after-conditional flow (the outer `if (gpu_horner_enabled
+    // && curve === bn254)` already ensures these are defined).
+    const horner_x = gpu_horner_sums_x_sb!;
+    const horner_y = gpu_horner_sums_y_sb!;
+    const horner_z = gpu_horner_sums_z_sb!;
+    const horner_bg_key = `${ws_key}:horner_bg:T=${num_subtasks}`;
+    const horner_bg =
+      context !== undefined
+        ? context.getOrCreatePersistentBindGroup(horner_bg_key, () =>
+            create_bind_group(device, subtask_reduce_pipe.bindGroupLayout, [
+              g_points_x_sb,
+              g_points_y_sb,
+              g_points_z_sb,
+              horner_x,
+              horner_y,
+              horner_z,
+            ]),
+          )
+        : create_bind_group(device, subtask_reduce_pipe.bindGroupLayout, [
+            g_points_x_sb,
+            g_points_y_sb,
+            g_points_z_sb,
+            horner_x,
+            horner_y,
+            horner_z,
+          ]);
 
     // Phase A: T workgroups in parallel, each reduces its subtask's slice.
     await execute_pipeline(
@@ -1132,7 +1250,6 @@ const compute_curve_msm = async (
     // (~250 µs). Readback already drains the pipeline regardless of
     // payload size; pulling T BigInts (~3 KB) instead of 1 (~80 B)
     // costs no measurable extra wait at this scale.
-    void horner_chain_pipe;
   }
 
   if (debug_trace && debug_capture_sb) {
@@ -1376,29 +1493,42 @@ const compute_curve_msm = async (
 };
 
 // Print CPU-side per-phase timing report alongside the GPU timestamp
-// breakdown. Makes it explicit which portion of per-MSM wall time is CPU
-// host work vs inside compute passes.
+// breakdown. Sorted by descending duration so the dominant phase jumps
+// out, with % of wall time per phase.
 const log_cpu_phase_report = (
   report: { phases: { label: string; ms: number }[]; total_wall_ms: number },
   curveId: string,
   input_size: number,
 ): void => {
   console.log(`[cpu-phases] curve=${curveId} N=${input_size}`);
+  const sorted = report.phases.slice().sort((a, b) => b.ms - a.ms);
+  const wall = report.total_wall_ms;
   let accounted = 0;
-  for (const { label, ms } of report.phases) {
-    console.log(`  ${label.padEnd(24)} ${ms.toFixed(2)} ms`);
+  for (const { label, ms } of sorted) {
+    const pct = wall > 0 ? (100 * ms) / wall : 0;
+    console.log(
+      `  ${label.padEnd(24)} ${ms.toFixed(2).padStart(7)} ms  ${pct.toFixed(1).padStart(5)}%`,
+    );
     accounted += ms;
   }
   console.log(
-    `  ${"wall (total)".padEnd(24)} ${report.total_wall_ms.toFixed(2)} ms`,
+    `  ${"wall (total)".padEnd(24)} ${wall.toFixed(2).padStart(7)} ms`,
   );
   console.log(
-    `  ${"accounted".padEnd(24)} ${accounted.toFixed(2)} ms (phases may overlap / nest)`,
+    `  ${"accounted".padEnd(24)} ${accounted.toFixed(2).padStart(7)} ms (phases may overlap / nest)`,
   );
 };
 
+// Stage families that are partially sampled inside batch_affine.ts:
+// only the first 8 of MAX_ROUNDS are profiled to stay under the
+// QuerySet capacity. Their `sum` is NOT representative of total round
+// cost — flag them in the output so the reader doesn't misinterpret.
+const SAMPLED_FAMILIES = new Set(["ba_schedule", "ba_inverse", "ba_apply"]);
+
 // Group per-pass timings by stage family (everything before the first `[`)
-// and print a compact breakdown. Output columns: stage, passes, sum(ms).
+// and print a compact, sorted-by-cost breakdown with % of total. The
+// dominant family appears first so picking the next optimization target
+// is a one-glance read.
 const log_profile_report = (
   entries: { label: string; ms: number }[],
   curveId: string,
@@ -1414,12 +1544,19 @@ const log_profile_report = (
     groups.set(family, g);
     total += ms;
   }
+  const rows = Array.from(groups.entries())
+    .map(([family, { count, sum }]) => ({ family, count, sum }))
+    .sort((a, b) => b.sum - a.sum);
   console.log(`[gpu-profile] curve=${curveId} N=${input_size}`);
-  for (const [family, { count, sum }] of groups) {
-    const countStr = count > 1 ? ` x${count}` : "";
-    console.log(`  ${family.padEnd(18)}${countStr.padEnd(5)} ${sum.toFixed(2)} ms`);
+  for (const { family, count, sum } of rows) {
+    const countStr = count > 1 ? `x${count}` : "";
+    const pct = total > 0 ? (100 * sum) / total : 0;
+    const sampled = SAMPLED_FAMILIES.has(family) ? " (sampled, first 8 rounds)" : "";
+    console.log(
+      `  ${family.padEnd(18)} ${countStr.padEnd(4)} ${sum.toFixed(2).padStart(7)} ms  ${pct.toFixed(1).padStart(5)}%${sampled}`,
+    );
   }
-  console.log(`  ${"total (passes only)".padEnd(23)} ${total.toFixed(2)} ms`);
+  console.log(`  ${"total (passes)".padEnd(23)} ${total.toFixed(2).padStart(7)} ms`);
 };
 
 export const calculate_workgoups = async (input_size: number) => {
@@ -1677,42 +1814,99 @@ const decompose_scalars_only_gpu = async (
   timestampWrites?: GPUComputePassTimestampWrites,
   cpu_timer?: CpuTimer,
   context?: GpuContext,
+  // When provided, this kernel additionally atomicAdds the per-input
+  // chunk indices into `count_col_ptr_sb`, eliminating the separate
+  // transpose_count dispatch. Caller MUST zero `count_col_ptr_sb`
+  // before this kernel runs (the orchestrator handles that via
+  // commandEncoder.clearBuffer). Saves ~3 ms at N=2^16 by avoiding
+  // a full pass over scalar_chunks_sb.
+  count_col_ptr_sb?: GPUBuffer,
 ): Promise<GPUBuffer> => {
+  const fuse_count = count_col_ptr_sb !== undefined;
   const shaderCode = shaderManager.gen_decompose_scalars_signed_only_shader(
     workgroup_size,
     num_y_workgroups,
     num_subtasks,
     num_columns,
+    undefined,
+    undefined,
+    fuse_count,
   );
 
+  // Scalar upload: contents change every call (different scalars), but
+  // the buffer size is constant. Cache the buffer object on the context
+  // and re-upload only the contents per call. Saves the per-call
+  // device.createBuffer / GC churn on the ~2 MB scalar buffer at N=2^16.
   cpu_timer?.mark("upload_scalars_begin");
-  const scalars_sb = create_and_write_sb(device, scalars_buffer);
+  const decomp_key = `${curveConfig.id}:decomp:${num_subtasks}:${num_columns}:${input_size}`;
+  let scalars_sb: GPUBuffer;
+  if (context !== undefined) {
+    scalars_sb = context.acquirePersistentBuffer(
+      `${decomp_key}:scalars`,
+      scalars_buffer.length,
+    );
+    device.queue.writeBuffer(scalars_sb, 0, scalars_buffer);
+  } else {
+    scalars_sb = create_and_write_sb(device, scalars_buffer);
+  }
   cpu_timer?.phaseFrom("upload_scalars", "upload_scalars_begin");
 
-  const scalar_chunks_sb = create_sb(device, input_size * num_subtasks * 4);
+  // Output buffer: fully written by the kernel, no clear needed. Cache
+  // when context provided.
+  const scalar_chunks_sb =
+    context !== undefined
+      ? context.acquirePersistentBuffer(
+          `${decomp_key}:scalar_chunks`,
+          input_size * num_subtasks * 4,
+        )
+      : create_sb(device, input_size * num_subtasks * 4);
+
   const params_bytes = numbers_to_u8s_for_gpu([input_size]);
-  const params_ub = create_and_write_ub(device, params_bytes);
+  let params_ub: GPUBuffer;
+  if (context !== undefined) {
+    const got = context.acquirePersistentUniform(
+      `${decomp_key}:params_ub`,
+      params_bytes.length,
+    );
+    params_ub = got.buffer;
+    if (got.created) device.queue.writeBuffer(params_ub, 0, params_bytes);
+  } else {
+    params_ub = create_and_write_ub(device, params_bytes);
+  }
 
   cpu_timer?.mark("compile_scalars_only_begin");
+  // Pipeline layout depends on whether we fuse the count phase. The
+  // fused variant adds a 4th binding (col_ptr) and produces a different
+  // pipeline (different cache key suffix).
+  const layoutTypes: Array<"read-only-storage" | "storage" | "uniform"> =
+    fuse_count
+      ? ["read-only-storage", "storage", "uniform", "storage"]
+      : ["read-only-storage", "storage", "uniform"];
+  const pipeKeySuffix = fuse_count ? ":fused-count" : "";
   const { pipeline: computePipeline, bindGroupLayout } =
     await compile_pipeline_cached(
       device,
-      ["read-only-storage", "storage", "uniform"],
+      layoutTypes,
       shaderCode,
       "main",
       context,
-      `${curveConfig.id}:decompose_scalars_only:${workgroup_size}:${num_y_workgroups}:${num_subtasks}:${num_columns}:${input_size}`,
+      `${curveConfig.id}:decompose_scalars_only${pipeKeySuffix}:${workgroup_size}:${num_y_workgroups}:${num_subtasks}:${num_columns}:${input_size}`,
     );
   cpu_timer?.phaseFrom(
     "compile_scalars_only_shader",
     "compile_scalars_only_begin",
   );
 
-  const bindGroup = create_bind_group(device, bindGroupLayout, [
-    scalars_sb,
-    scalar_chunks_sb,
-    params_ub,
-  ]);
+  const bgBuffers: GPUBuffer[] = fuse_count
+    ? [scalars_sb, scalar_chunks_sb, params_ub, count_col_ptr_sb!]
+    : [scalars_sb, scalar_chunks_sb, params_ub];
+  const bgKey = `${decomp_key}:bg${pipeKeySuffix}`;
+  const bindGroup =
+    context !== undefined
+      ? context.getOrCreatePersistentBindGroup(bgKey, () =>
+          create_bind_group(device, bindGroupLayout, bgBuffers),
+        )
+      : create_bind_group(device, bindGroupLayout, bgBuffers);
 
   execute_pipeline(
     commandEncoder,
@@ -1760,6 +1954,13 @@ const transpose_gpu_parallel = async (
   context: GpuContext | undefined,
   curveId: string,
   chunk_size: number,
+  // When provided, the caller has already populated the per-subtask
+  // column counts (via a fused decompose+count pass). This function
+  // skips the standalone count dispatch and uses the supplied buffer
+  // directly. The buffer's contents must hold the same layout as
+  // transpose_count's output (slot k+1 of each subtask's slice = count
+  // of column k).
+  prepopulated_col_ptr_sb?: GPUBuffer,
   timestampWritesCount?: GPUComputePassTimestampWrites,
   timestampWritesScan?: GPUComputePassTimestampWrites,
   timestampWritesScatter?: GPUComputePassTimestampWrites,
@@ -1767,19 +1968,53 @@ const transpose_gpu_parallel = async (
   all_csc_col_ptr_sb: GPUBuffer;
   all_csc_val_idxs_sb: GPUBuffer;
 }> => {
-  const all_csc_col_ptr_sb = create_sb(
-    device,
-    num_subtasks * (num_columns + 1) * 4,
-  );
-  const all_csc_val_idxs_sb = create_sb(device, scalar_chunks_sb.size);
-  const all_curr_sb = create_sb(device, num_subtasks * num_columns * 4);
+  // Cache the transpose workspace on the persistent context when possible.
+  // col_ptr and all_curr are atomicAdd targets and MUST be zeroed before
+  // each call — added explicit clearBuffer dispatches below. val_idxs is
+  // fully overwritten by the scatter phase so no clear is needed.
+  const xpose_key = `${curveId}:xpose:${num_subtasks}:${num_columns}:${input_size}`;
+  const acquire_xpose = (suffix: string, size: number): GPUBuffer =>
+    context !== undefined
+      ? context.acquirePersistentBuffer(`${xpose_key}:${suffix}`, size)
+      : create_sb(device, size);
+  // When a pre-populated col_ptr is passed in, reuse it directly so the
+  // fused decompose-count kernel's atomicAdd output flows straight into
+  // the scan + scatter phases here.
+  const all_csc_col_ptr_sb =
+    prepopulated_col_ptr_sb ??
+    acquire_xpose("col_ptr", num_subtasks * (num_columns + 1) * 4);
+  const all_csc_val_idxs_sb = acquire_xpose("val_idxs", scalar_chunks_sb.size);
+  const all_curr_sb = acquire_xpose("curr", num_subtasks * num_columns * 4);
+
+  // atomicAdd needs zero start. When the caller pre-populated col_ptr,
+  // they're responsible for zeroing it before their decompose kernel
+  // runs (the orchestrator clears it before decompose); skip clearing
+  // it again here.
+  if (context !== undefined) {
+    if (prepopulated_col_ptr_sb === undefined) {
+      commandEncoder.clearBuffer(all_csc_col_ptr_sb);
+    }
+    commandEncoder.clearBuffer(all_curr_sb);
+  }
 
   const params_bytes = numbers_to_u8s_for_gpu([
     num_rows,
     num_columns,
     input_size,
   ]);
-  const params_ub = create_and_write_ub(device, params_bytes);
+  // Cache the params uniform too — its values are constant for a given
+  // (num_rows, num_columns, input_size) tuple.
+  let params_ub: GPUBuffer;
+  if (context !== undefined) {
+    const got = context.acquirePersistentUniform(
+      `${xpose_key}:params_ub`,
+      params_bytes.length,
+    );
+    params_ub = got.buffer;
+    if (got.created) device.queue.writeBuffer(params_ub, 0, params_bytes);
+  } else {
+    params_ub = create_and_write_ub(device, params_bytes);
+  }
 
   // Workgroup shape: 64 threads in X (one per input index), one wg per subtask
   // in Y. Allows max parallelism for count/scatter while keeping each row's
@@ -1789,33 +2024,50 @@ const transpose_gpu_parallel = async (
   const phase_y_workgroups = num_subtasks;
 
   // Phase 1: count. n*T threads, each atomicAdd to the column counter.
-  cpu_timer?.mark("compile_xpose_count_begin");
-  const count_pipe = await compile_pipeline_cached(
-    device,
-    ["read-only-storage", "storage", "uniform"],
-    countShader,
-    "main",
-    context,
-    `${curveId}:transpose_count:${phase_workgroup_size}:${chunk_size}:${num_subtasks}:${input_size}`,
-  );
-  cpu_timer?.phaseFrom(
-    "compile_transpose_count_shader",
-    "compile_xpose_count_begin",
-  );
-  const count_bg = create_bind_group(device, count_pipe.bindGroupLayout, [
-    scalar_chunks_sb,
-    all_csc_col_ptr_sb,
-    params_ub,
-  ]);
-  execute_pipeline(
-    commandEncoder,
-    count_pipe.pipeline,
-    count_bg,
-    phase_x_workgroups,
-    phase_y_workgroups,
-    1,
-    timestampWritesCount,
-  );
+  // SKIPPED when the caller pre-populated col_ptr via a fused
+  // decompose+count pass — same atomicAdd happens there, just inline
+  // with the scalar decomposition.
+  if (prepopulated_col_ptr_sb === undefined) {
+    cpu_timer?.mark("compile_xpose_count_begin");
+    const count_pipe = await compile_pipeline_cached(
+      device,
+      ["read-only-storage", "storage", "uniform"],
+      countShader,
+      "main",
+      context,
+      `${curveId}:transpose_count:${phase_workgroup_size}:${chunk_size}:${num_subtasks}:${input_size}`,
+    );
+    cpu_timer?.phaseFrom(
+      "compile_transpose_count_shader",
+      "compile_xpose_count_begin",
+    );
+    // Bind groups can be cached when the underlying buffers are persistent
+    // (i.e. context is provided). scalar_chunks_sb is also persistent —
+    // see decompose_scalars_only_gpu — so the count_bg is fully stable.
+    const count_bg =
+      context !== undefined
+        ? context.getOrCreatePersistentBindGroup(`${xpose_key}:count_bg`, () =>
+            create_bind_group(device, count_pipe.bindGroupLayout, [
+              scalar_chunks_sb,
+              all_csc_col_ptr_sb,
+              params_ub,
+            ]),
+          )
+        : create_bind_group(device, count_pipe.bindGroupLayout, [
+            scalar_chunks_sb,
+            all_csc_col_ptr_sb,
+            params_ub,
+          ]);
+    execute_pipeline(
+      commandEncoder,
+      count_pipe.pipeline,
+      count_bg,
+      phase_x_workgroups,
+      phase_y_workgroups,
+      1,
+      timestampWritesCount,
+    );
+  }
 
   // Phase 2: scan. ONE workgroup of 256 threads PER subtask. Each
   // workgroup runs a chunked Hillis–Steele inclusive scan over its
@@ -1835,10 +2087,18 @@ const transpose_gpu_parallel = async (
     "compile_transpose_scan_shader",
     "compile_xpose_scan_begin",
   );
-  const scan_bg = create_bind_group(device, scan_pipe.bindGroupLayout, [
-    all_csc_col_ptr_sb,
-    params_ub,
-  ]);
+  const scan_bg =
+    context !== undefined
+      ? context.getOrCreatePersistentBindGroup(`${xpose_key}:scan_bg`, () =>
+          create_bind_group(device, scan_pipe.bindGroupLayout, [
+            all_csc_col_ptr_sb,
+            params_ub,
+          ]),
+        )
+      : create_bind_group(device, scan_pipe.bindGroupLayout, [
+          all_csc_col_ptr_sb,
+          params_ub,
+        ]);
   execute_pipeline(
     commandEncoder,
     scan_pipe.pipeline,
@@ -1871,13 +2131,24 @@ const transpose_gpu_parallel = async (
     "compile_transpose_scatter_shader",
     "compile_xpose_scatter_begin",
   );
-  const scatter_bg = create_bind_group(device, scatter_pipe.bindGroupLayout, [
-    scalar_chunks_sb,
-    all_csc_col_ptr_sb,
-    all_csc_val_idxs_sb,
-    all_curr_sb,
-    params_ub,
-  ]);
+  const scatter_bg =
+    context !== undefined
+      ? context.getOrCreatePersistentBindGroup(`${xpose_key}:scatter_bg`, () =>
+          create_bind_group(device, scatter_pipe.bindGroupLayout, [
+            scalar_chunks_sb,
+            all_csc_col_ptr_sb,
+            all_csc_val_idxs_sb,
+            all_curr_sb,
+            params_ub,
+          ]),
+        )
+      : create_bind_group(device, scatter_pipe.bindGroupLayout, [
+          scalar_chunks_sb,
+          all_csc_col_ptr_sb,
+          all_csc_val_idxs_sb,
+          all_curr_sb,
+          params_ub,
+        ]);
   execute_pipeline(
     commandEncoder,
     scatter_pipe.pipeline,
@@ -2252,11 +2523,24 @@ const bpr_1 = async (
     );
   }
 
-  // Parameters as a uniform buffer
+  // Parameters as a uniform buffer. Contents (subtask_idx, num_columns,
+  // num_x_workgroups) are constant per (subtask_idx, layout) tuple, so
+  // we cache them on the context when one is provided.
   const params_bytes = numbers_to_u8s_for_gpu([
     subtask_idx, num_columns, num_x_workgroups
   ]);
-  const params_ub = create_and_write_ub(device, params_bytes);
+  const bpr1_key = `${curveId ?? "x"}:bpr1:${workgroup_size}:${num_columns}:${num_x_workgroups}:${subtask_idx}`;
+  let params_ub: GPUBuffer;
+  if (context !== undefined && !debug && !debug_capture_sb) {
+    const got = context.acquirePersistentUniform(
+      `${bpr1_key}:params_ub`,
+      params_bytes.length,
+    );
+    params_ub = got.buffer;
+    if (got.created) device.queue.writeBuffer(params_ub, 0, params_bytes);
+  } else {
+    params_ub = create_and_write_ub(device, params_bytes);
+  }
 
   // When debug_capture_sb is provided, the BPR shader was compiled with the
   // capture_debug Mustache flag, which adds @binding(7) for debug_capture.
@@ -2281,10 +2565,18 @@ const bpr_1 = async (
     );
   cpu_timer?.accumulate("compile_bpr1_shader", performance.now() - _b1_compile_t0);
 
-  const bindGroup = create_bind_group(device, bindGroupLayout, debug_capture_sb
+  // Cache bind group when buffers are persistent (warm-cached path).
+  // Non-debug path only — debug variants use transient copies.
+  const bg_buffers = debug_capture_sb
     ? [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub, debug_capture_sb]
-    : [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub],
-  );
+    : [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub];
+  const bindGroup =
+    context !== undefined && !debug && !debug_capture_sb
+      ? context.getOrCreatePersistentBindGroup(
+          `${bpr1_key}:bg:${assume_affine_buckets ? "aff" : mixed_safe_buckets ? "mxs" : "gen"}:bench=${bench_flags_key || "none"}`,
+          () => create_bind_group(device, bindGroupLayout, bg_buffers),
+        )
+      : create_bind_group(device, bindGroupLayout, bg_buffers);
 
   const num_threads = num_x_workgroups * workgroup_size;
   const num_y_workgroups = 1;
@@ -2444,11 +2736,22 @@ const bpr_2 = async (
   // stage_1 would never take effect on the GPU.
   bench_flags_key = "",
 ) => {
-  // Parameters as a uniform buffer
+  // Parameters as a uniform buffer (cached on context when not debug).
   const params_bytes = numbers_to_u8s_for_gpu([
     subtask_idx, num_columns, num_x_workgroups
   ]);
-  const params_ub = create_and_write_ub(device, params_bytes);
+  const bpr2_key = `${curveId ?? "x"}:bpr2:${workgroup_size}:${num_columns}:${num_x_workgroups}:${subtask_idx}`;
+  let params_ub: GPUBuffer;
+  if (context !== undefined && !debug && !debug_capture_sb) {
+    const got = context.acquirePersistentUniform(
+      `${bpr2_key}:params_ub`,
+      params_bytes.length,
+    );
+    params_ub = got.buffer;
+    if (got.created) device.queue.writeBuffer(params_ub, 0, params_bytes);
+  } else {
+    params_ub = create_and_write_ub(device, params_bytes);
+  }
 
   const bindLayoutTypes: Array<"storage" | "uniform" | "read-only-storage"> =
     debug_capture_sb
@@ -2467,10 +2770,17 @@ const bpr_2 = async (
     );
   cpu_timer?.accumulate("compile_bpr2_shader", performance.now() - _b2_compile_t0);
 
-  const bindGroup = create_bind_group(device, bindGroupLayout, debug_capture_sb
+  // Cache the bind group when buffers are persistent.
+  const bg_buffers = debug_capture_sb
     ? [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub, debug_capture_sb]
-    : [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub],
-  );
+    : [bucket_sum_x_sb, bucket_sum_y_sb, bucket_sum_z_sb, g_points_x_sb, g_points_y_sb, g_points_z_sb, params_ub];
+  const bindGroup =
+    context !== undefined && !debug && !debug_capture_sb
+      ? context.getOrCreatePersistentBindGroup(
+          `${bpr2_key}:bg:${assume_affine_buckets ? "aff" : mixed_safe_buckets ? "mxs" : "gen"}:bench=${bench_flags_key || "none"}`,
+          () => create_bind_group(device, bindGroupLayout, bg_buffers),
+        )
+      : create_bind_group(device, bindGroupLayout, bg_buffers);
 
   const num_threads = num_x_workgroups * workgroup_size;
   const num_y_workgroups = 1;

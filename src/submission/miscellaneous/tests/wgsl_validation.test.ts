@@ -136,6 +136,25 @@ const validateWgsl = (
       );
     });
 
+    test("decompose_scalars_signed_only fused-count variant", () => {
+      // Variant with `count_into_col_ptr=true` adds @binding(3) for the
+      // atomic col_ptr buffer and emits an atomicAdd inside the per-input
+      // loop. Used by the warm-cached path to skip the standalone
+      // transpose_count dispatch.
+      expectValid(
+        "bn254-decomp-scalars-fused",
+        sm_bn254.gen_decompose_scalars_signed_only_shader(
+          WORKGROUP_SIZE,
+          1,
+          NUM_SUBTASKS,
+          NUM_COLUMNS,
+          undefined,
+          undefined,
+          true,
+        ),
+      );
+    });
+
     test("transpose count/scan/scatter (parallel BN254)", () => {
       expectValid("bn254-transpose-count", sm_bn254.gen_transpose_count_shader(64));
       expectValid("bn254-transpose-scan", sm_bn254.gen_transpose_scan_shader(NUM_SUBTASKS));
@@ -169,6 +188,24 @@ const validateWgsl = (
       expectValid(
         "bn254-bpr-legacy",
         sm_bn254.gen_bpr_shader(WORKGROUP_SIZE, false, false, false),
+      );
+    });
+
+    test("legacy + safe_first_add_no_collision", () => {
+      // The collision-check-skipping variant for the first add (m += b)
+      // in the running-sum loop. Uses general add_points_no_collision
+      // (the same function exercised by stage_2's double_and_add) — NOT
+      // mixed_no_collision, which has independent Tint codegen issues.
+      expectValid(
+        "bn254-bpr-legacy-safe-first",
+        sm_bn254.gen_bpr_shader(
+          WORKGROUP_SIZE,
+          false,
+          false,
+          false,
+          undefined,
+          true, // safe_first_add_no_collision
+        ),
       );
     });
     test("mixed_safe", () => {

@@ -47,6 +47,31 @@ export class GpuContext {
   private readonly sbPool = new Map<number, GPUBuffer[]>();
   private readonly sbInFlight = new Set<GPUBuffer>();
 
+  // Key-keyed persistent storage-buffer cache. Unlike `sbPool`, these
+  // buffers are tied to a stable identity (e.g. "bn254:bucket_sum_x")
+  // and survive across MSM calls — repeat calls with the same input_size
+  // / num_subtasks reuse the SAME GPUBuffer object every time. This is
+  // what enables bind-group caching downstream (WebGPU requires the same
+  // GPUBuffer object reference for the bind group to remain valid).
+  //
+  // Used for per-MSM workspace buffers: SMVP/BPR coordinate scratch,
+  // transpose CSC pointers, batch-affine running_x/y, pair pool, etc.
+  // The buffer is recreated only if the requested size changes (size
+  // bumps when the user benchmarks a different N).
+  private readonly persistentBuffers = new Map<string, GPUBuffer>();
+
+  // Persistent uniform-buffer cache. Same idea as persistentBuffers but
+  // for uniforms; the contents are written once when first created and
+  // reused thereafter. Caller must manage write-once via the boolean
+  // returned by `getOrCreatePersistentUniform`.
+  private readonly persistentUniforms = new Map<string, GPUBuffer>();
+
+  // Persistent bind-group cache. Bind groups are functions of (layout,
+  // GPUBuffer references), so once we make the underlying buffers
+  // persistent the bind group itself can also be cached. Cache key is
+  // arbitrary but should encode the call site + pipeline variant.
+  private readonly persistentBindGroups = new Map<string, GPUBindGroup>();
+
   // Cached ShaderManager per (curveId, chunk_size, input_size) so that
   // template substitution (Mustache) happens at most once per
   // configuration. The substitution output is deterministic; there is no
@@ -150,6 +175,105 @@ export class GpuContext {
   }
 
   /**
+   * Acquire a persistent storage buffer keyed by `cacheKey`. Returns the
+   * same `GPUBuffer` object across calls so long as `size` matches; if
+   * the requested size differs from the cached one, the old buffer is
+   * destroyed and a fresh one allocated.
+   *
+   * Use this for per-MSM workspace buffers whose size depends only on
+   * (input_size, num_subtasks, num_columns, num_words) — these survive
+   * across MSM calls in a benchmark loop, eliminating the per-call
+   * allocator round-trip and (more importantly) keeping the buffer
+   * identity stable so cached bind groups remain valid.
+   *
+   * Caller is responsible for clearing buffer contents when needed
+   * (e.g. atomic counters, transpose count arrays). Buffers that are
+   * fully overwritten by their first writer each call don't need a clear.
+   */
+  acquirePersistentBuffer(cacheKey: string, size: number): GPUBuffer {
+    const existing = this.persistentBuffers.get(cacheKey);
+    if (existing && existing.size === size) {
+      return existing;
+    }
+    if (existing) {
+      // Size changed — invalidate any bind groups that reference this
+      // key's buffer and destroy the old buffer.
+      this.invalidateBindGroupsReferencing(cacheKey);
+      existing.destroy();
+    }
+    const buf = this.device.createBuffer({
+      size,
+      usage: read_write_buffer_usage,
+    });
+    this.persistentBuffers.set(cacheKey, buf);
+    return buf;
+  }
+
+  /**
+   * Persistent uniform buffer. Same lifecycle as `acquirePersistentBuffer`
+   * but with `UNIFORM` usage. The returned object has `created === true`
+   * the first time (or after a size change) so the caller knows it must
+   * write the uniform contents; subsequent calls return the cached buffer
+   * with `created === false` and the caller can skip the write.
+   */
+  acquirePersistentUniform(
+    cacheKey: string,
+    size: number,
+  ): { buffer: GPUBuffer; created: boolean } {
+    const existing = this.persistentUniforms.get(cacheKey);
+    if (existing && existing.size === size) {
+      return { buffer: existing, created: false };
+    }
+    if (existing) existing.destroy();
+    const buf = this.device.createBuffer({
+      size,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.persistentUniforms.set(cacheKey, buf);
+    return { buffer: buf, created: true };
+  }
+
+  /**
+   * Persistent bind group cache. The caller passes a `cacheKey` that
+   * encodes the pipeline + which buffers are bound; if a bind group is
+   * already cached for that key it's returned directly, otherwise
+   * `build()` is invoked and the result cached.
+   *
+   * SAFETY: the underlying buffers must come from `acquirePersistentBuffer`
+   * (so their identities are stable). If a buffer is recreated (size
+   * change), this entry is invalidated automatically by
+   * `acquirePersistentBuffer`. Bind groups built against pooled or
+   * fresh-allocated buffers must NOT be cached here.
+   */
+  getOrCreatePersistentBindGroup(
+    cacheKey: string,
+    build: () => GPUBindGroup,
+  ): GPUBindGroup {
+    let bg = this.persistentBindGroups.get(cacheKey);
+    if (!bg) {
+      bg = build();
+      this.persistentBindGroups.set(cacheKey, bg);
+    }
+    return bg;
+  }
+
+  /**
+   * Drop any cached bind group entries whose key contains `bufferKey`.
+   * Called when a persistent buffer is recreated due to size change so
+   * stale bind groups aren't returned.
+   */
+  private invalidateBindGroupsReferencing(bufferKey: string): void {
+    // Bind-group cache keys are constructed by the caller and conventionally
+    // include the buffer keys they reference. The simplest safe policy is
+    // to drop ALL bind groups when any buffer changes — buffer-size changes
+    // are rare (only when the user switches N).
+    if (this.persistentBindGroups.size > 0) {
+      this.persistentBindGroups.clear();
+    }
+    void bufferKey;
+  }
+
+  /**
    * Release the entire GPU context. Destroys the device and invalidates
    * every cached pipeline and pooled buffer. Call this when the page is
    * tearing down, not between MSMs.
@@ -162,6 +286,9 @@ export class GpuContext {
     this.pipelineCache.clear();
     this.sbPool.clear();
     this.sbInFlight.clear();
+    this.persistentBuffers.clear();
+    this.persistentUniforms.clear();
+    this.persistentBindGroups.clear();
     this.shaderManagerCache.clear();
   }
 }

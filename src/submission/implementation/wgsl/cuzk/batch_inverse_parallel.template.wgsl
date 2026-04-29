@@ -40,14 +40,27 @@
 //      So global_total = wg_fwd[TPB-1] = wg_bwd[0].
 //   4. Thread 0 computes inv_global = inv(global_total) — single fr_inv.
 //      Broadcast via wg_inv_total.
-//   5. Each thread walks back through its chunk:
+//   5. Each thread walks back through its chunk. The key trick: within
+//      a single block, block_excl_prefix cancels algebraically, so the
+//      back-walk reduces to the standard 2-mul/element batch inverse
+//      on the per-block prefix array.
+//
+//        inv(global_prefix[k]) · global_prefix[k-1]
+//          = inv(block_excl_prefix · P_in[k]) · (block_excl_prefix · P_in[k-1])
+//          = inv(P_in[k]) · P_in[k-1]    // block_excl_prefix cancels
+//
+//      So:
 //        block_excl_prefix[i] = wg_fwd[i-1] (or R for i=0)
 //        block_excl_suffix[i] = wg_bwd[i+1] (or R for i=TPB-1)
-//        inv_acc = inv_global * block_excl_suffix[i]   // = inv(prefix[end_of_block_i])
+//        // Setup: inv(block_total) = inv_global · block_excl_prefix · block_excl_suffix
+//        inv_acc = inv(block_total[i])              // 2 muls (setup, one-time)
 //        For k from chunk_end-1 down to chunk_start:
-//          left = block_excl_prefix * (k>chunk_start ? prefix[k-1] : R)
-//          out[k] = inv_acc * left
-//          inv_acc = inv_acc * inputs[k]
+//          out[k] = inv_acc · (k>chunk_start ? prefix[k-1] : R)   // 1 mul (or 0)
+//          inv_acc = inv_acc · inputs[k]                           // 1 mul
+//
+//      Cost: 2N muls in back-walk + N muls in forward + 2 muls setup
+//      = 3N + O(1) per workgroup. Previously 3N + N back-walk muls
+//      (extra mul-by-block_excl_prefix per element) = 4N total.
 //
 // TPB = 64 keeps workgroup memory at 2 * 64 * sizeof(BigInt) = 10240
 // bytes (BN254: BigInt = 80 bytes), comfortably under the WebGPU
@@ -188,33 +201,42 @@ fn main(
         block_excl_suffix = wg_bwd[tid + 1u];
     }
 
-    // inv_acc = inv(prefix[end_of_block_i])
-    //         = inv_global * block_excl_suffix[i]
+    // Setup: inv_acc = inv(block_total[tid]) = inv(prefix_in_block[chunk_end-1])
+    //   = inv_global * block_excl_prefix * block_excl_suffix
+    // Costs 2 muls once, but lets the back-walk run as the standard
+    // 2-mul/element batch inverse — saving 1 mul per element vs the
+    // previous formulation that multiplied by block_excl_prefix every
+    // iteration.
     var inv_global: BigInt = wg_inv_total;
-    var inv_acc: BigInt = montgomery_product(&inv_global, &block_excl_suffix);
+    var inv_acc: BigInt = montgomery_product(&inv_global, &block_excl_prefix);
+    inv_acc = montgomery_product(&inv_acc, &block_excl_suffix);
 
-    // Walk from k = chunk_end-1 down to chunk_start.
+    // Walk from k = chunk_end-1 down to chunk_start. Within a block,
+    // block_excl_prefix cancels algebraically (see header comment), so
+    // we run the standard backward batch-inverse over the per-block
+    // prefix array: 2 muls/element (1 output + 1 update).
     var k: u32 = chunk_end;
     while (k > chunk_start) {
         k = k - 1u;
 
-        // left = block_excl_prefix * (prefix[k-1] if k > chunk_start else R)
-        var left: BigInt;
+        // out[k] = inv_acc * prefix_in_block[k-1]   (or inv_acc itself for k = chunk_start)
+        var inv_a_k: BigInt;
         if (k > chunk_start) {
             var prev_in_block: BigInt = prefix[slice_offset + k - 1u];
-            left = montgomery_product(&block_excl_prefix, &prev_in_block);
+            inv_a_k = montgomery_product(&inv_acc, &prev_in_block);
         } else {
-            left = block_excl_prefix;
+            inv_a_k = inv_acc;
         }
-
-        // out[k] = inv_acc * left = inv(a[k])
-        var inv_a_k: BigInt = montgomery_product(&inv_acc, &left);
         outputs[slice_offset + k] = inv_a_k;
 
-        // Update: inv_acc <- inv_acc * a[k]
-        // After this, inv_acc = inv(prefix[k-1]) for the next iteration.
-        var a_k: BigInt = inputs[slice_offset + k];
-        inv_acc = montgomery_product(&inv_acc, &a_k);
+        // Update: inv_acc <- inv_acc * a[k] = inv(prefix_in_block[k-1])
+        // for the next iteration. The update on the last iteration
+        // (k = chunk_start) is wasted — minor cost, kept for code
+        // simplicity; the loop exit condition skips it naturally.
+        if (k > chunk_start) {
+            var a_k: BigInt = inputs[slice_offset + k];
+            inv_acc = montgomery_product(&inv_acc, &a_k);
+        }
     }
 
     {{{ recompile }}}

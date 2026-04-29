@@ -119,18 +119,37 @@ export const smvp_batch_affine_gpu = async (
   cpu_timer: CpuTimer | undefined,
   context: GpuContext | undefined,
   profiler?: Profiler,
+  // True iff every external buffer above (point_x/y, all_csc_*,
+  // bucket_sum_*) has stable identity across calls. When true, bind
+  // groups and uniforms can be cached on the context. When false (cold
+  // path with transient buffers) we fall back to per-call bind-group
+  // creation. Caller's responsibility to set correctly.
+  externals_persistent = false,
 ): Promise<void> => {
   const half_num_columns = num_columns / 2;
   const total_buckets = num_subtasks * num_columns;
   const num_words = shaderManager.num_words;
   const limb_byte_length = num_words * 4;
 
-  // ----- Workspace buffers (per-MSM allocations; not cached for simplicity) -----
+  // ----- Workspace buffers -----
+  // When a persistent context is provided, all per-MSM workspace buffers
+  // are pulled from `context.acquirePersistentBuffer` and survive across
+  // calls (same GPUBuffer object every iteration of the benchmark loop).
+  // Without a context (cold path), fall back to fresh `create_sb` per call.
+  // Each MSM call had previously paid ~80 MB × 5 buffers = ~400 MB of
+  // allocator round-trips at N=2^16; collapsing those to one-time gives a
+  // measurable wall-time win.
   const ws_byte_len = total_buckets * limb_byte_length;
-  const running_x_sb = create_sb(device, ws_byte_len);
-  const running_y_sb = create_sb(device, ws_byte_len);
-  const bucket_cursor_sb = create_sb(device, total_buckets * 4);
-  const bucket_active_sb = create_sb(device, total_buckets * 4);
+  const ws_key = `bn254:ba:${num_subtasks}:${num_columns}:${num_words}`;
+  const acquire_ws = (suffix: string, size: number): GPUBuffer =>
+    context !== undefined
+      ? context.acquirePersistentBuffer(`${ws_key}:${suffix}`, size)
+      : create_sb(device, size);
+
+  const running_x_sb = acquire_ws("running_x", ws_byte_len);
+  const running_y_sb = acquire_ws("running_y", ws_byte_len);
+  const bucket_cursor_sb = acquire_ws("bucket_cursor", total_buckets * 4);
+  const bucket_active_sb = acquire_ws("bucket_active", total_buckets * 4);
 
   // Pair pool. Cross-subtask SMVP layout:
   //   - SMVP path: each subtask owns a slice of `num_columns` slots.
@@ -141,22 +160,44 @@ export const smvp_batch_affine_gpu = async (
   const MAX_PAIRS_PER_SUBTASK = num_columns; // worst-case per round
   const pool_capacity = num_subtasks * MAX_PAIRS_PER_SUBTASK;
   const pair_buf_size = pool_capacity * limb_byte_length;
-  const pair_delta_sb = create_sb(device, pair_buf_size);
-  const pair_inv_sb = create_sb(device, pair_buf_size);
-  const pair_prefix_sb = create_sb(device, pair_buf_size);
-  const pair_target_meta_sb = create_sb(device, pool_capacity * 8); // vec2<u32>
+  const pair_delta_sb = acquire_ws("pair_delta", pair_buf_size);
+  const pair_inv_sb = acquire_ws("pair_inv", pair_buf_size);
+  const pair_prefix_sb = acquire_ws("pair_prefix", pair_buf_size);
+  const pair_target_meta_sb = acquire_ws("pair_target_meta", pool_capacity * 8); // vec2<u32>
   // Per-subtask atomic counters. cleared between rounds.
-  const pair_counter_sb = create_sb(device, num_subtasks * 4);
+  const pair_counter_sb = acquire_ws("pair_counter", num_subtasks * 4);
   // Pre-filled count buffer for the finalize batch_inverse. T entries,
   // each set to half_num_columns — every workgroup processes its own
   // h-element slice. Inverse kernel reads count_buf[wid.x] for the
   // per-workgroup count and uses the pitch uniform for the slice stride.
-  const finalize_count_sb = create_and_write_sb(
-    device,
-    new Uint8Array(
-      new Uint32Array(new Array(num_subtasks).fill(half_num_columns)).buffer,
-    ),
-  );
+  // Contents are constant across MSM calls, so we write once on first
+  // acquisition and skip the writeBuffer thereafter.
+  let finalize_count_sb: GPUBuffer;
+  if (context !== undefined) {
+    finalize_count_sb = context.acquirePersistentBuffer(
+      `${ws_key}:finalize_count`,
+      num_subtasks * 4,
+    );
+    // Re-write the constants every time (cheap — T u32s = 64 B at T=16)
+    // rather than tracking a "first call" flag. Avoids a subtle bug where
+    // a bigger N then smaller N would leave stale values in the cached
+    // buffer (acquirePersistentBuffer resets identity on size change but
+    // not on contents).
+    device.queue.writeBuffer(
+      finalize_count_sb,
+      0,
+      new Uint8Array(
+        new Uint32Array(new Array(num_subtasks).fill(half_num_columns)).buffer,
+      ),
+    );
+  } else {
+    finalize_count_sb = create_and_write_sb(
+      device,
+      new Uint8Array(
+        new Uint32Array(new Array(num_subtasks).fill(half_num_columns)).buffer,
+      ),
+    );
+  }
 
   // ----- Shaders -----
   const init_workgroup_size = 256;
@@ -327,23 +368,42 @@ export const smvp_batch_affine_gpu = async (
   );
 
   // ----- Uniforms -----
+  // All uniforms are constant for a given (num_subtasks, num_columns,
+  // input_size) tuple. With a persistent context they're cached and the
+  // contents written once on first acquisition; without one we fall back
+  // to per-call create_and_write_ub.
+  const acquire_ub = (
+    suffix: string,
+    bytes: Uint8Array,
+  ): GPUBuffer => {
+    if (context === undefined) {
+      return create_and_write_ub(device, bytes);
+    }
+    const { buffer, created } = context.acquirePersistentUniform(
+      `${ws_key}:${suffix}`,
+      bytes.length,
+    );
+    if (created) device.queue.writeBuffer(buffer, 0, bytes);
+    return buffer;
+  };
+
   // Init: (total_buckets, num_columns, input_size, 0)
-  const init_ub = create_and_write_ub(
-    device,
+  const init_ub = acquire_ub(
+    "init_ub",
     numbers_to_u8s([total_buckets, num_columns, input_size, 0]),
   );
 
   // Schedule: single uniform shared across all subtasks. Cross-subtask
   // dispatch derives the subtask index from global_id.z, so the uniform
   // only carries layout constants. Layout: (num_columns, input_size, 0, 0)
-  const schedule_ub = create_and_write_ub(
-    device,
+  const schedule_ub = acquire_ub(
+    "schedule_ub",
     numbers_to_u8s([num_columns, input_size, 0, 0]),
   );
 
   // Apply: 1 uniform (constant across subtasks). (num_columns, input_size, 0, 0)
-  const apply_ub = create_and_write_ub(
-    device,
+  const apply_ub = acquire_ub(
+    "apply_ub",
     numbers_to_u8s([num_columns, input_size, 0, 0]),
   );
 
@@ -353,12 +413,12 @@ export const smvp_batch_affine_gpu = async (
   //                                       per-round pair pool slice)
   //   - Finalize: pitch = half_num_columns (T workgroups, each subtask's
   //                                          h-element slice)
-  const inverse_smvp_ub = create_and_write_ub(
-    device,
+  const inverse_smvp_ub = acquire_ub(
+    "inverse_smvp_ub",
     numbers_to_u8s([num_columns, 0, 0, 0]),
   );
-  const inverse_finalize_ub = create_and_write_ub(
-    device,
+  const inverse_finalize_ub = acquire_ub(
+    "inverse_finalize_ub",
     numbers_to_u8s([half_num_columns, 0, 0, 0]),
   );
 
@@ -367,13 +427,40 @@ export const smvp_batch_affine_gpu = async (
   // in the uniform must match. subtask_offset=0 because the kernels
   // derive their subtask from gidz / id-arithmetic.
   // Layout: (num_y_workgroups, num_z_workgroups, 0, num_columns)
-  const finalize_ub = create_and_write_ub(
-    device,
+  const finalize_ub = acquire_ub(
+    "finalize_ub",
     numbers_to_u8s([f_num_y_workgroups, f_num_z_workgroups, 0, num_columns]),
   );
 
   // ----- Bind groups -----
-  const init_bg = create_bind_group(device, init_pipe.layout, [
+  // Bind groups are cached on the context too. Since every buffer above
+  // is now persistent (stable identity across calls), the bind group
+  // built from those buffers is also stable. The cache key encodes the
+  // pipeline variant + shape so pipeline-layout changes invalidate
+  // automatically.
+  //
+  // Note: the SMVP-side bind groups depend on `all_csc_col_ptr_sb` /
+  // `all_csc_val_idxs_sb` / `point_x_sb` / `point_y_sb` which originate
+  // OUTSIDE batch_affine.ts (they come from the cached_bases or per-call
+  // transpose output). For the warm + cached-bases path used by the
+  // benchmark, those are also persistent — see the workspace allocator
+  // in submission.ts. For the cold path we still create fresh bind
+  // groups every call.
+  const persistent_bgs = context !== undefined && externals_persistent;
+  const acquire_bg = (
+    suffix: string,
+    layout: GPUBindGroupLayout,
+    buffers: GPUBuffer[],
+  ): GPUBindGroup => {
+    if (persistent_bgs) {
+      return context!.getOrCreatePersistentBindGroup(`${ws_key}:${suffix}`, () =>
+        create_bind_group(device, layout, buffers),
+      );
+    }
+    return create_bind_group(device, layout, buffers);
+  };
+
+  const init_bg = acquire_bg("init_bg", init_pipe.layout, [
     all_csc_col_ptr_sb,
     all_csc_val_idxs_sb,
     point_x_sb,
@@ -387,7 +474,7 @@ export const smvp_batch_affine_gpu = async (
 
   // Single schedule bind group — cross-subtask dispatch covers all T
   // subtasks in one launch (z=T).
-  const schedule_bg = create_bind_group(device, schedule_pipe.layout, [
+  const schedule_bg = acquire_bg("schedule_bg", schedule_pipe.layout, [
     all_csc_col_ptr_sb,
     all_csc_val_idxs_sb,
     point_x_sb,
@@ -399,7 +486,7 @@ export const smvp_batch_affine_gpu = async (
     schedule_ub,
   ]);
 
-  const inverse_bg = create_bind_group(device, inverse_pipe.layout, [
+  const inverse_bg = acquire_bg("inverse_bg", inverse_pipe.layout, [
     pair_delta_sb,
     pair_prefix_sb,
     pair_inv_sb,
@@ -407,7 +494,7 @@ export const smvp_batch_affine_gpu = async (
     inverse_smvp_ub,
   ]);
 
-  const apply_bg = create_bind_group(device, apply_pipe.layout, [
+  const apply_bg = acquire_bg("apply_bg", apply_pipe.layout, [
     all_csc_val_idxs_sb,
     point_x_sb,
     point_y_sb,
@@ -422,8 +509,8 @@ export const smvp_batch_affine_gpu = async (
   // Single bind groups for collect and apply — finalize runs as one
   // dispatch over T·h threads (z=num_subtasks). The inverse pass
   // dispatches T workgroups, each handling one h-slice in parallel.
-  const finalize_collect_bg = create_bind_group(
-    device,
+  const finalize_collect_bg = acquire_bg(
+    "finalize_collect_bg",
     finalize_collect_pipe.layout,
     [
       running_x_sb,
@@ -437,16 +524,20 @@ export const smvp_batch_affine_gpu = async (
     ],
   );
 
-  const finalize_inverse_bg = create_bind_group(device, inverse_pipe.layout, [
-    pair_delta_sb,
-    pair_prefix_sb,
-    pair_inv_sb,
-    finalize_count_sb,
-    inverse_finalize_ub,
-  ]);
+  const finalize_inverse_bg = acquire_bg(
+    "finalize_inverse_bg",
+    inverse_pipe.layout,
+    [
+      pair_delta_sb,
+      pair_prefix_sb,
+      pair_inv_sb,
+      finalize_count_sb,
+      inverse_finalize_ub,
+    ],
+  );
 
-  const finalize_apply_bg = create_bind_group(
-    device,
+  const finalize_apply_bg = acquire_bg(
+    "finalize_apply_bg",
     finalize_apply_pipe.layout,
     [
       running_x_sb,
@@ -483,28 +574,50 @@ export const smvp_batch_affine_gpu = async (
   // every (subtask, bucket) pair.
   //
   // MAX_ROUNDS is a hard cap on bucket depth — pairs scheduled past it
-  // are silently dropped, producing a wrong MSM. The bottleneck is
-  // subtask 15 (the top 16-bit chunk of a 256-bit scalar): BN254 Fr is
-  // ~2^253.77, so chunk 15 only takes values in [0, ~12000), not the
-  // full [0, 65536). Effective bucket count for that subtask ≈ 12000,
-  // so its avg load is N/12000 (~5× higher than the other 15 subtasks).
-  // Max depth across 12000 buckets ≈ λ + sqrt(2·λ·ln(12000)), and we
-  // pick MAX_ROUNDS ~ 2× that for safety:
-  //
-  //   N=2^16: λ=5.5,  max~15,  MAX_ROUNDS=64
-  //   N=2^17: λ=10.9, max~25,  MAX_ROUNDS=64
-  //   N=2^18: λ=21.8, max~42,  MAX_ROUNDS=96
-  //   N=2^19: λ=43.7, max~73,  MAX_ROUNDS=192
-  //   N=2^20: λ=87.4, max~129, MAX_ROUNDS=256
+  // are silently dropped, producing a wrong MSM. At chunk_size=16 the
+  // bottleneck is subtask 15 (the top 16-bit chunk of a 256-bit
+  // scalar): BN254 Fr is ~2^253.77, so chunk 15 only takes values in
+  // [0, ~12000), giving avg load N/12000 (~5× higher than the other 15
+  // subtasks). At chunk_size=15 the top chunk has 14 useful bits → ~14000
+  // active buckets, λ_top ≈ N/14000 (very close to non-top λ = N/16384),
+  // so the top no longer dominates and the bound is the global max
+  // bucket depth.
   //
   // Each idle round costs a clearBuffer + 3 dispatches + bind-group
-  // bind, so don't blanket-set 256. The right fix is indirect dispatch
-  // with early-exit on `pair_counter == 0` — let the GPU itself decide.
+  // bind. Keep MAX_ROUNDS just above the worst-case max depth so we
+  // don't waste round overhead. Max ≈ λ + √(2·λ·ln B):
+  //
+  //   chunk_size=16 (B_top≈12000, λ=N/12000):
+  //     N=2^16: λ=5.5,  max~15,  MAX_ROUNDS=64
+  //     N=2^17: λ=10.9, max~25,  MAX_ROUNDS=64
+  //     N=2^18: λ=21.8, max~42,  MAX_ROUNDS=96
+  //     N=2^19: λ=43.7, max~73,  MAX_ROUNDS=192
+  //     N=2^20: λ=87.4, max~129, MAX_ROUNDS=256
+  //
+  //   chunk_size=15 (B_top≈14000, B_other=16384, λ_top≈N/14000):
+  //     N=2^16: λ=4.7,  max~14,  MAX_ROUNDS=32
+  //     N=2^17: λ=9.4,  max~22,  MAX_ROUNDS=48
+  //     N=2^18: λ=18.7, max~36,  MAX_ROUNDS=64
+  //     N=2^19: λ=37.4, max~63,  MAX_ROUNDS=128
+  //     N=2^20: λ=74.9, max~114, MAX_ROUNDS=192
+  //
+  // The right long-term fix is indirect dispatch with early-exit on
+  // `pair_counter == 0` — let the GPU itself decide. Until then, this
+  // table is the per-N tuning.
+  const cs15 = num_columns === (1 << 15);
   let MAX_ROUNDS: number;
-  if (input_size >= 1 << 20) MAX_ROUNDS = 256;
-  else if (input_size >= 1 << 19) MAX_ROUNDS = 192;
-  else if (input_size >= 1 << 18) MAX_ROUNDS = 96;
-  else MAX_ROUNDS = 64;
+  if (cs15) {
+    if (input_size >= 1 << 20) MAX_ROUNDS = 192;
+    else if (input_size >= 1 << 19) MAX_ROUNDS = 128;
+    else if (input_size >= 1 << 18) MAX_ROUNDS = 64;
+    else if (input_size >= 1 << 17) MAX_ROUNDS = 48;
+    else MAX_ROUNDS = 32;
+  } else {
+    if (input_size >= 1 << 20) MAX_ROUNDS = 256;
+    else if (input_size >= 1 << 19) MAX_ROUNDS = 192;
+    else if (input_size >= 1 << 18) MAX_ROUNDS = 96;
+    else MAX_ROUNDS = 64;
+  }
   const sched_x_groups = Math.ceil(num_columns / schedule_workgroup_size);
   const apply_x_groups = Math.ceil(
     MAX_PAIRS_PER_SUBTASK / apply_workgroup_size,
