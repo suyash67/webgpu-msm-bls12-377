@@ -34,6 +34,16 @@ import {
   execute_pipeline_indirect,
 } from "./gpu";
 
+// Per-stage profiling budgets for the per-round loop. Picked together
+// with the fixed-stage budget elsewhere in the MSM so the total fits
+// under the Profiler's 64-stage cap on this hardware. `ba_inverse`
+// gets enough slots to cover every active round at every benchmark
+// size we test (N=2^16..2^18); the others stay at 8 samples since
+// their per-round cost is stable.
+export const PROFILE_INVERSE_ROUNDS = 38;
+export const PROFILE_SCHEDULE_ROUNDS = 8;
+export const PROFILE_APPLY_ROUNDS = 8;
+
 const numbers_to_u8s = (values: number[]): Uint8Array => {
   const buf = new Uint8Array(values.length * 4);
   const view = new DataView(buf.buffer);
@@ -673,14 +683,38 @@ export const smvp_batch_affine_gpu = async (
   // dispatch_args kernel) — the apply pass uses dispatchWorkgroupsIndirect.
   const counter_clear_bytes = num_subtasks * 4;
 
+  // Per-stage profiling budgets (kept in sync with PROFILE_*_ROUNDS
+  // exports below). Rationale, given the 64-stage Dawn QuerySet cap:
+  //
+  //   * Fixed stages outside this loop (decompose + transpose×2 +
+  //     ba_init + finalize×3 + bpr×2 + subtask_reduce) consume ~10
+  //     slots. That leaves 54 slots for round-loop profiling.
+  //
+  //   * `ba_inverse` is the dominant per-round cost AND the one that
+  //     varies most as bucket cursors advance. It gets the largest
+  //     budget so we capture the full active-round curve. With
+  //     `PROFILE_INVERSE_ROUNDS = 38`, we cover every active round at
+  //     N=2^18 (max bucket depth ~36), ALL rounds at N≤2^17, and have
+  //     2 spare slots of buffer at N=2^18.
+  //
+  //   * `ba_schedule` and `ba_apply` keep 8 sampled rounds each — they
+  //     are stable per-round-cost stages (schedule is full-work every
+  //     round; apply scales with max pair count, captured by indirect
+  //     dispatch's X dim already). 8 samples are representative.
+  //
+  //   * `ba_dispatch_args` is no longer profiled — it consistently
+  //     reports 0.00 ms (single-thread, single-workgroup arithmetic),
+  //     so the slot is better spent on `ba_inverse`.
+  //
+  //   * Total round-loop profile slots used = 38 + 8 + 8 = 54. Plus
+  //     ~10 fixed = 64, exactly at cap.
   for (let round = 0; round < MAX_ROUNDS; round++) {
     // Reset all per-subtask pair counters in one clear.
     commandEncoder.clearBuffer(pair_counter_sb, 0, counter_clear_bytes);
 
-    // Profile only the first 8 rounds — stays under the Profiler's
-    // 64-stage cap (Dawn rejects oversized QuerySets and wedges the
-    // device into silent-fail mode).
-    const sample_round = round < 8;
+    const sample_schedule = round < PROFILE_SCHEDULE_ROUNDS;
+    const sample_inverse = round < PROFILE_INVERSE_ROUNDS;
+    const sample_apply = round < PROFILE_APPLY_ROUNDS;
 
     // 2a. Schedule — all T subtasks in one dispatch (z=T).
     await execute_pipeline(
@@ -690,14 +724,15 @@ export const smvp_batch_affine_gpu = async (
       sched_x_groups,
       1,
       num_subtasks,
-      sample_round ? profiler?.stage(`ba_schedule[r=${round}]`) : undefined,
+      sample_schedule ? profiler?.stage(`ba_schedule[r=${round}]`) : undefined,
     );
 
     // 2b. Compute indirect-dispatch args from pair_counter. Single
     // workgroup of one thread; reads the per-subtask atomic counts
     // schedule just wrote and emits (X, Y, Z) triples for inverse and
     // apply into dispatch_args_sb. Lets the next two passes skip empty
-    // rounds entirely and shrink with the actual max pair count.
+    // rounds entirely and shrink with the actual max pair count. Not
+    // profiled — see budget rationale above.
     await execute_pipeline(
       commandEncoder,
       dispatch_args_pipe.pipeline,
@@ -705,9 +740,7 @@ export const smvp_batch_affine_gpu = async (
       1,
       1,
       1,
-      sample_round
-        ? profiler?.stage(`ba_dispatch_args[r=${round}]`)
-        : undefined,
+      undefined,
     );
 
     // 2c. Batch inverse — INDIRECT. T workgroups when any subtask has
@@ -719,7 +752,7 @@ export const smvp_batch_affine_gpu = async (
       inverse_bg,
       dispatch_args_sb,
       0,
-      sample_round ? profiler?.stage(`ba_inverse[r=${round}]`) : undefined,
+      sample_inverse ? profiler?.stage(`ba_inverse[r=${round}]`) : undefined,
     );
 
     // 2d. Apply scatter — INDIRECT. (ceil(max/wg), 1, T) workgroups,
@@ -730,7 +763,7 @@ export const smvp_batch_affine_gpu = async (
       apply_bg,
       dispatch_args_sb,
       12,
-      sample_round ? profiler?.stage(`ba_apply[r=${round}]`) : undefined,
+      sample_apply ? profiler?.stage(`ba_apply[r=${round}]`) : undefined,
     );
   }
 

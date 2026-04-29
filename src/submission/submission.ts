@@ -41,7 +41,12 @@ import {
   precompute_bn254_bases,
 } from "./implementation/cuzk/cached_bases";
 import { bn254_prepare_glv_inputs } from "./implementation/cuzk/glv_bn254";
-import { smvp_batch_affine_gpu } from "./implementation/cuzk/batch_affine";
+import {
+  smvp_batch_affine_gpu,
+  PROFILE_SCHEDULE_ROUNDS,
+  PROFILE_INVERSE_ROUNDS,
+  PROFILE_APPLY_ROUNDS,
+} from "./implementation/cuzk/batch_affine";
 import {
   u8s_to_bigints,
   u8s_to_numbers,
@@ -1288,20 +1293,28 @@ const compute_curve_msm = async (
             gpu_horner_sums_z_sb!,
           ],
           /* custom_size */ num_subtasks * num_words * 4,
+          /* source_offset */ 0,
+          /* dest_offset */ 0,
+          cpu_timer,
         )
-      : await read_from_gpu(device, commandEncoder, [
-          g_points_x_sb,
-          g_points_y_sb,
-          g_points_z_sb,
-        ]);
+      : await read_from_gpu(
+          device,
+          commandEncoder,
+          [g_points_x_sb, g_points_y_sb, g_points_z_sb],
+          /* custom_size */ 0,
+          /* source_offset */ 0,
+          /* dest_offset */ 0,
+          cpu_timer,
+        );
   cpu_timer.phaseFrom("readback_total", "readback_begin");
 
   // Read profiling timings and log a per-stage breakdown before we destroy
   // the device. Must run after submit() inside read_from_gpu but before
   // device.destroy() invalidates the readback buffer.
   const profile = await profiler.report();
+  let gpu_profiled_total_ms: number | undefined;
   if (profile && log_result) {
-    log_profile_report(profile, curveConfig.id, input_size);
+    gpu_profiled_total_ms = log_profile_report(profile, curveConfig.id, input_size);
   }
   if (profile_capture !== undefined) {
     profile_capture.profile = profile;
@@ -1485,7 +1498,12 @@ const compute_curve_msm = async (
 
   if (log_result) {
     const cpu_report = cpu_timer.report();
-    log_cpu_phase_report(cpu_report, curveConfig.id, input_size);
+    log_cpu_phase_report(
+      cpu_report,
+      curveConfig.id,
+      input_size,
+      gpu_profiled_total_ms,
+    );
     console.log(r);
   }
 
@@ -1495,12 +1513,31 @@ const compute_curve_msm = async (
 // Print CPU-side per-phase timing report alongside the GPU timestamp
 // breakdown. Sorted by descending duration so the dominant phase jumps
 // out, with % of wall time per phase.
+//
+// `gpu_profiled_total_ms` (when provided) is the sum of every
+// profiler.stage() pair the encoder produced. With it we can compute and
+// label `gpu_untimestamped` = `gpu_compute_wall − gpu_profiled_total`,
+// which is the slice of GPU work that ran but wasn't captured by
+// individual timestamps: untimestamped clearBuffer/copyBufferToBuffer
+// ops, inter-pass resource barriers, and any compute pass whose round
+// is past the profiler's first-8 sampling window. This is exactly the
+// "where is the rest of the time going?" answer that the per-stage
+// rows can't give on their own when sampling is in effect.
 const log_cpu_phase_report = (
   report: { phases: { label: string; ms: number }[]; total_wall_ms: number },
   curveId: string,
   input_size: number,
+  gpu_profiled_total_ms?: number,
 ): void => {
   console.log(`[cpu-phases] curve=${curveId} N=${input_size}`);
+  // Pull out the OSWD-derived diagnostic phases so we can present them
+  // in a structured way alongside the rest.
+  const findPhase = (label: string): number | undefined =>
+    report.phases.find((p) => p.label === label)?.ms;
+  const gpu_compute_wall = findPhase("gpu_compute_wall");
+  const mapasync_overhead = findPhase("mapasync_overhead");
+  const readback_total = findPhase("readback_total");
+
   const sorted = report.phases.slice().sort((a, b) => b.ms - a.ms);
   const wall = report.total_wall_ms;
   let accounted = 0;
@@ -1517,23 +1554,58 @@ const log_cpu_phase_report = (
   console.log(
     `  ${"accounted".padEnd(24)} ${accounted.toFixed(2).padStart(7)} ms (phases may overlap / nest)`,
   );
+
+  // GPU time decomposition: only printable when we got a ground-truth
+  // gpu_compute_wall from `device.queue.onSubmittedWorkDone()` and a
+  // sum of profiled passes from the GPU profile report.
+  if (gpu_compute_wall !== undefined && gpu_profiled_total_ms !== undefined) {
+    const untimestamped = Math.max(0, gpu_compute_wall - gpu_profiled_total_ms);
+    console.log("[gpu-readback-decomposition]");
+    console.log(
+      `  ${"gpu_compute_wall".padEnd(28)} ${gpu_compute_wall.toFixed(2).padStart(7)} ms  (ground truth: submit -> onSubmittedWorkDone)`,
+    );
+    console.log(
+      `  ${"  profiled passes (sum)".padEnd(28)} ${gpu_profiled_total_ms.toFixed(2).padStart(7)} ms  (sum of every profiler.stage())`,
+    );
+    console.log(
+      `  ${"  untimestamped".padEnd(28)} ${untimestamped.toFixed(2).padStart(7)} ms  (sampled late rounds + clearBuffer + copies + barriers)`,
+    );
+    if (mapasync_overhead !== undefined) {
+      console.log(
+        `  ${"mapasync_overhead".padEnd(28)} ${mapasync_overhead.toFixed(2).padStart(7)} ms  (DMA + Chrome event-loop polling)`,
+      );
+    }
+    if (readback_total !== undefined) {
+      console.log(
+        `  ${"readback_total".padEnd(28)} ${readback_total.toFixed(2).padStart(7)} ms  (= gpu_compute_wall + mapasync_overhead + ~staging alloc)`,
+      );
+    }
+  }
 };
 
-// Stage families that are partially sampled inside batch_affine.ts:
-// only the first 8 of MAX_ROUNDS are profiled to stay under the
-// QuerySet capacity. Their `sum` is NOT representative of total round
-// cost — flag them in the output so the reader doesn't misinterpret.
-const SAMPLED_FAMILIES = new Set(["ba_schedule", "ba_inverse", "ba_apply"]);
+// Stage families that may be partially sampled inside batch_affine.ts —
+// when their `count` < MAX_ROUNDS the sum is NOT representative of total
+// round cost. The profiling budget per family lives in batch_affine.ts
+// (PROFILE_*_ROUNDS); we annotate any row whose count is less than what
+// it ought to be so the reader doesn't misinterpret the sum as a total.
+const SAMPLED_FAMILY_BUDGETS: Record<string, number> = {
+  ba_schedule: PROFILE_SCHEDULE_ROUNDS,
+  ba_inverse: PROFILE_INVERSE_ROUNDS,
+  ba_apply: PROFILE_APPLY_ROUNDS,
+};
 
 // Group per-pass timings by stage family (everything before the first `[`)
 // and print a compact, sorted-by-cost breakdown with % of total. The
 // dominant family appears first so picking the next optimization target
 // is a one-glance read.
+//
+// Returns the sum of all profiled-pass durations so the caller can pass
+// it into log_cpu_phase_report for the gpu_compute_wall decomposition.
 const log_profile_report = (
   entries: { label: string; ms: number }[],
   curveId: string,
   input_size: number,
-): void => {
+): number => {
   const groups = new Map<string, { count: number; sum: number }>();
   let total = 0;
   for (const { label, ms } of entries) {
@@ -1551,12 +1623,15 @@ const log_profile_report = (
   for (const { family, count, sum } of rows) {
     const countStr = count > 1 ? `x${count}` : "";
     const pct = total > 0 ? (100 * sum) / total : 0;
-    const sampled = SAMPLED_FAMILIES.has(family) ? " (sampled, first 8 rounds)" : "";
+    const budget = SAMPLED_FAMILY_BUDGETS[family];
+    const sampled =
+      budget !== undefined ? ` (sampled, first ${budget} rounds)` : "";
     console.log(
       `  ${family.padEnd(18)} ${countStr.padEnd(4)} ${sum.toFixed(2).padStart(7)} ms  ${pct.toFixed(1).padStart(5)}%${sampled}`,
     );
   }
   console.log(`  ${"total (passes)".padEnd(23)} ${total.toFixed(2).padStart(7)} ms`);
+  return total;
 };
 
 export const calculate_workgoups = async (input_size: number) => {

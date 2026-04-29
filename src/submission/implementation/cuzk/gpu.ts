@@ -56,7 +56,25 @@ export const create_sb = (device: GPUDevice, size: number) => {
   });
 };
 
-// Read from all the specified storage buffers and return the data as bytes
+// Read from all the specified storage buffers and return the data as bytes.
+//
+// When a `cpu_timer` is provided, the readback is decomposed into two
+// independent sub-phases for diagnostic clarity:
+//   - `gpu_compute_wall`: time from `submit` returning until
+//      `onSubmittedWorkDone()` resolves. This is the GROUND TRUTH total
+//      GPU compute wall, including every encoded pass — sampled or not,
+//      timestamped or not — plus inter-pass barriers, clearBuffers, and
+//      copyBufferToBuffer ops in this same encoder. It is NOT under-
+//      counted by the profiler's first-8-rounds sampling.
+//   - `mapasync_overhead`: time from `onSubmittedWorkDone` resolving
+//      until `Promise.all(mapAsync)` resolves. This is DMA + Chrome's
+//      event-loop polling latency for staging-buffer map-readiness;
+//      no GPU compute happens during this window.
+//
+// Adding `onSubmittedWorkDone` does NOT add wall time in steady state:
+// `mapAsync` already waits for the same fence the GPU uses to signal
+// queue completion, so we're inserting a checkpoint into a wait we
+// would do anyway.
 export const read_from_gpu = async (
   device: GPUDevice,
   commandEncoder: GPUCommandEncoder,
@@ -64,6 +82,7 @@ export const read_from_gpu = async (
   custom_size = 0,
   source_offset = 0,
   dest_offset = 0,
+  cpu_timer?: CpuTimer,
 ) => {
   const staging_buffers: GPUBuffer[] = [];
   for (const storage_buffer of storage_buffers) {
@@ -83,7 +102,16 @@ export const read_from_gpu = async (
   }
 
   // Finish encoding commands and submit to GPU device command queue
+  cpu_timer?.mark("gpu_compute_wall_begin");
   device.queue.submit([commandEncoder.finish()]);
+
+  // Wait for all queued GPU work to complete. This includes everything
+  // in the encoder we just submitted: every compute pass (timestamped
+  // or not), every clearBuffer, every copyBufferToBuffer. The duration
+  // we measure here is therefore the ACTUAL total GPU wall time for
+  // the MSM, not the under-counted sampled-stage sum.
+  await device.queue.onSubmittedWorkDone();
+  cpu_timer?.phaseFrom("gpu_compute_wall", "gpu_compute_wall_begin");
 
   // Kick off all mapAsync calls IN PARALLEL, then await in a Promise.all.
   // Sequential awaits would serialize the latency: each mapAsync call has
@@ -92,10 +120,12 @@ export const read_from_gpu = async (
   // and third resolve. Browsers (Chrome's Dawn in particular) batch
   // map-readiness notifications, so issuing them all at once and awaiting
   // a single Promise.all collapses three round-trips into one wait.
+  cpu_timer?.mark("mapasync_overhead_begin");
   const map_promises = staging_buffers.map((b) =>
     b.mapAsync(GPUMapMode.READ, 0, b.size),
   );
   await Promise.all(map_promises);
+  cpu_timer?.phaseFrom("mapasync_overhead", "mapasync_overhead_begin");
 
   const data: Uint8Array[] = [];
   for (let i = 0; i < staging_buffers.length; i++) {
