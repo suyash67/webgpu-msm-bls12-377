@@ -3,6 +3,13 @@ const WORD_SIZE = {{ word_size }}u;
 const MASK = {{ mask }}u;
 const TWO_POW_WORD_SIZE = {{ two_pow_word_size }}u;
 const N0 = {{ n0 }}u;
+// p^(-1) mod 2^WORD_SIZE. Used by `bigint_halve_k_mod_p` (the m-trick
+// in fr_inv's CTZ-bulk halving): given x in [0, p), find m in [0, 2^k)
+// such that x + m·p ≡ 0 (mod 2^k), then x' = (x + m·p) >> k. Solving
+// for m: m ≡ -x · p^(-1) (mod 2^k). Since p is odd, p^(-1) mod 2^k
+// exists and equals (p^(-1) mod 2^WORD_SIZE) & ((1<<k)-1) for any k
+// ≤ WORD_SIZE.
+const P_INV_MOD_2W = {{ p_inv_mod_2w }}u;
 
 fn get_p() -> BigInt {
     var p: BigInt;

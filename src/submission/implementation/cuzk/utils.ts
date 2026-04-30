@@ -449,6 +449,29 @@ export const compute_mont_radix = (num_words: number, word_size: number) => {
   return BigInt(2) ** BigInt(num_words * word_size);
 };
 
+// p^(-1) mod 2^bits via Hensel/Newton lifting. p must be odd. Returns a
+// number in [0, 2^bits). Used for the m-trick in fr_inv's CTZ-bulk
+// halving (see `bigint_halve_k_mod_p` in bigint.template.wgsl). The
+// iteration `y ← y · (2 - p · y) (mod 2^bits)` doubles the number of
+// correct bits each step, so log2(bits) iterations suffice.
+export const compute_mod_inverse_pow2 = (
+  p: bigint,
+  bits: number,
+): number => {
+  assert((p & BigInt(1)) === BigInt(1), "p must be odd to invert mod 2^k");
+  const mod = BigInt(1) << BigInt(bits);
+  const mask = mod - BigInt(1);
+  // Initial guess: y0 = 1 is correct mod 2 since p is odd.
+  let y = BigInt(1);
+  // Each step ~doubles the correct-bit count; ceil(log2(bits)) is enough.
+  for (let i = 0; i < bits; i++) {
+    y = (y * (BigInt(2) - p * y)) & mask;
+  }
+  // Sanity check: p · y ≡ 1 (mod 2^bits).
+  assert(((p * y) & mask) === BigInt(1));
+  return Number(y);
+};
+
 export const compute_mont_constants = (
   p: bigint,
   r: bigint,

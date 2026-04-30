@@ -44,24 +44,34 @@ fn get_r_cubed() -> BigInt {
     return r3;
 }
 
-// Field inversion via binary extended GCD.
+// Field inversion via binary extended GCD with two perf optimisations
+// over the textbook formulation:
+//
+//   * CTZ-bulk halving (T1.b). The textbook "while u even: shr1" inner
+//     loop iterates one bit at a time; instead we read the trailing-zero
+//     count of u's low limb and shift by that many bits in one limb-pass.
+//     For x1 we use the m-trick `bigint_halve_k_mod_p`: the unique
+//     m ∈ [0, 2^k) with (x1 + m·p) ≡ 0 (mod 2^k) lets us perform k
+//     halvings as one BigInt-add and one shr-by-k. Average ~2× speedup
+//     on the inner halving block (random binary GCD has E[ctz] ≈ 2).
+//
+//   * Limb-bound tracking (T1.c). We keep `top_u`, `top_v` as loose
+//     upper bounds on the highest non-zero limb of u and v. Both shrink
+//     monotonically as the algorithm progresses; using the bounded
+//     `_top` variants of shr1 / is_one / gte / sub halves the per-op
+//     cost on average across the ~250 outer iterations it takes for
+//     254-bit inputs to converge.
 //
 // Input `a` is in Montgomery form: the BigInt encodes the integer
 //   A = a * R mod p
 // where R = 2^(NUM_WORDS * WORD_SIZE) mod p. Output is also Montgomery
-// form: the integer
-//   mont(a^(-1)) = a^(-1) * R mod p.
+// form: mont(a^(-1)) = a^(-1) * R mod p.
 //
 // Algorithm:
 //
 //   1. Run binary extended GCD on (A, p) → integer B such that
 //      A * B ≡ 1 (mod p), i.e. B = A^(-1) mod p
 //        = (a*R)^(-1) mod p = a^(-1) * R^(-1) mod p.
-//
-//      Cost: ~256 outer iterations (each strips ≥1 bit from max(u, v))
-//      plus the inner halving loops. Each outer iteration does a few
-//      BigInt shifts / additions / subtractions / comparisons —
-//      drastically cheaper than a full montgomery_product.
 //
 //   2. Convert native → Montgomery via one montgomery_product against
 //      the precomputed constant R^3 mod p:
@@ -71,9 +81,8 @@ fn get_r_cubed() -> BigInt {
 //                             = a^(-1) * R = mont(a^(-1)) ✓
 //
 // Loop bound: the standard analysis of Stein's binary GCD on n-bit
-// inputs gives at most 2n outer iterations (pessimistic). For BN254
-// (p ≈ 254 bits) that is ≤ 508 iterations. Capped at 1024 for safety
-// — the algorithm always terminates well before this.
+// inputs gives at most 2n outer iterations. For BN254 (p ≈ 254 bits)
+// that's ≤ 508. Capped at 1024 for safety.
 fn fr_inv(a: BigInt) -> BigInt {
     var u: BigInt = a;
     var v: BigInt = get_p();
@@ -84,66 +93,66 @@ fn fr_inv(a: BigInt) -> BigInt {
 
     var p_const: BigInt = get_p();
 
-    // Loop until either u or v becomes 1. In the BN254 native-modular
-    // setting this terminates in ≤ 2 * 254 ≈ 508 outer iterations.
+    // Loose upper bounds on the topmost non-zero limb of u and v. p
+    // uses limb (NUM_WORDS - 1) (BN254: bit 254 fits in limb 19), and
+    // a < p so u also fits there at start. Both shrink monotonically;
+    // we tighten with `bigint_recompute_top` after every shift /
+    // subtraction. x1 / x2 stay in [0, p) throughout, so they don't
+    // benefit from limb-bound tracking.
+    var top_u: u32 = NUM_WORDS - 1u;
+    var top_v: u32 = NUM_WORDS - 1u;
+
     var inv_native: BigInt;
     var found = false;
     for (var iter: u32 = 0u; iter < 1024u; iter = iter + 1u) {
-        if (bigint_is_one(&u)) {
+        if (bigint_is_one_top(&u, top_u)) {
             inv_native = x1;
             found = true;
             break;
         }
-        if (bigint_is_one(&v)) {
+        if (bigint_is_one_top(&v, top_v)) {
             inv_native = x2;
             found = true;
             break;
         }
 
-        // Halve u while it is even, applying the parallel update on x1
-        // so the invariant A * x1 ≡ u (mod p) is maintained:
-        //   - if x1 is even, just halve it
-        //   - else add p (which is odd) to make it even, then halve
-        // This keeps x1 in [0, p). WGSL forbids passing the same
-        // function-scope pointer as two parameters to bigint_add /
-        // bigint_sub (Tint's strict aliasing rule rejects "invalid
-        // aliased pointer argument"), so we route through tmp locals.
+        // Halve u while it's even, applying matched halvings to x1 mod p
+        // so the invariant A * x1 ≡ u (mod p) is maintained. The
+        // `bigint_ctz_lo_capped` returns 1..WORD_SIZE-1 trailing zeros
+        // of the low limb; if the low limb itself is zero (we've cleared
+        // a full word of trailing zeros) it returns WORD_SIZE-1, so the
+        // bulk shift always makes progress and we re-enter the loop to
+        // strip more.
         loop {
             if (!bigint_is_even(&u)) { break; }
-            bigint_shr1(&u);
-            if (!bigint_is_even(&x1)) {
-                // x1 + p < 2p fits in NUM_WORDS * WORD_SIZE = 260 bits.
-                var tmp: BigInt;
-                let _c = bigint_add(&x1, &p_const, &tmp);
-                x1 = tmp;
-            }
-            bigint_shr1(&x1);
+            let k = bigint_ctz_lo_capped(&u);
+            bigint_shr_k_in_word_top(&u, k, top_u);
+            top_u = bigint_recompute_top(&u, top_u);
+            bigint_halve_k_mod_p(&x1, &p_const, k);
         }
 
         // Same for v / x2.
         loop {
             if (!bigint_is_even(&v)) { break; }
-            bigint_shr1(&v);
-            if (!bigint_is_even(&x2)) {
-                var tmp: BigInt;
-                let _c = bigint_add(&x2, &p_const, &tmp);
-                x2 = tmp;
-            }
-            bigint_shr1(&x2);
+            let k = bigint_ctz_lo_capped(&v);
+            bigint_shr_k_in_word_top(&v, k, top_v);
+            top_v = bigint_recompute_top(&v, top_v);
+            bigint_halve_k_mod_p(&x2, &p_const, k);
         }
 
         // Both u and v are now odd. Subtract the smaller from the
         // larger; mirror the subtraction on the x1/x2 coefficients
-        // mod p (fr_sub returns canonical [0, p)).
-        if (bigint_gte(&u, &v)) {
-            var tmp_u: BigInt;
-            let _b = bigint_sub(&u, &v, &tmp_u);
-            u = tmp_u;
+        // mod p (fr_sub returns canonical [0, p)). The cost-bounding
+        // top is the larger of the two — at most one of u, v can be
+        // > the other so iterating up to max(top_u, top_v) is tight.
+        let top_uv: u32 = max(top_u, top_v);
+        if (bigint_gte_top(&u, &v, top_uv)) {
+            bigint_sub_top_inplace(&u, &v, top_uv);
+            top_u = bigint_recompute_top(&u, top_u);
             x1 = fr_sub(&x1, &x2);
         } else {
-            var tmp_v: BigInt;
-            let _b = bigint_sub(&v, &u, &tmp_v);
-            v = tmp_v;
+            bigint_sub_top_inplace(&v, &u, top_uv);
+            top_v = bigint_recompute_top(&v, top_v);
             x2 = fr_sub(&x2, &x1);
         }
     }

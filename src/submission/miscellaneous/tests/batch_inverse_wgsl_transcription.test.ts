@@ -57,14 +57,71 @@ const frPow = (base: bigint, exp: bigint): bigint => {
   return result;
 };
 
-// fr_inv(a) — line-for-line CPU mirror of the binary extended GCD
-// implementation in fr_pow.template.wgsl.
+// fr_inv(a) — line-for-line CPU mirror of the optimised binary extended
+// GCD in fr_pow.template.wgsl.
 //
 // Operates in NATIVE form throughout — the WGSL kernel works in
 // Montgomery form, but the encoding is an isomorphism so any algorithm
 // correct in native form is correct in Montgomery form (the WGSL
 // version handles the encoding via a final montgomery_product against
 // R^3 mod p). Same shape, same termination, same loop bounds.
+//
+// The WGSL implementation uses two perf optimisations the JS mirror
+// faithfully reproduces:
+//   * CTZ-bulk halving — instead of "while u even: shr1", read the
+//     trailing-zero count of u's low limb and shift by k bits in one
+//     pass. For x1 we use the m-trick: compute m s.t. (x1 + m·p) ≡ 0
+//     (mod 2^k) using p^(-1) mod 2^WORD_SIZE, then halve in one go.
+//   * Limb-bound tracking — cosmetic at the JS level (BigInt arith is
+//     not limb-aware) but matches the WGSL shape.
+//
+// The CPU mirror deliberately mimics the m-trick path even though
+// plain bigint arithmetic could just halve directly: we want the test
+// to fail if the WGSL m-trick is ever broken.
+const WORD_SIZE = 13;
+const TWO_POW_WORD_SIZE = 1n << BigInt(WORD_SIZE);
+const WORD_MASK = TWO_POW_WORD_SIZE - 1n;
+
+// p^(-1) mod 2^WORD_SIZE via Hensel lifting. Same algorithm as
+// `compute_mod_inverse_pow2` in implementation/cuzk/utils.ts.
+const computePInvMod2w = (p: bigint, bits: number): bigint => {
+  const mod = BigInt(1) << BigInt(bits);
+  const mask = mod - BigInt(1);
+  let y = BigInt(1);
+  for (let i = 0; i < bits; i++) {
+    y = (y * (BigInt(2) - p * y)) & mask;
+  }
+  return y;
+};
+const P_INV_MOD_2W = computePInvMod2w(BN254_BASE_FIELD, WORD_SIZE);
+
+// CTZ in low limb only, capped at WORD_SIZE - 1. Mirrors
+// `bigint_ctz_lo_capped` in bigint.template.wgsl.
+const ctzLoCapped = (x: bigint): number => {
+  const lo = x & WORD_MASK;
+  if (lo === 0n) return WORD_SIZE - 1;
+  let k = 0;
+  let v = lo;
+  while ((v & 1n) === 0n && k < WORD_SIZE - 1) {
+    k += 1;
+    v >>= 1n;
+  }
+  return k;
+};
+
+// Halve x mod p by 2^k in one step using the m-trick. Mirrors
+// `bigint_halve_k_mod_p` in bigint.template.wgsl. k must satisfy
+// 0 < k < WORD_SIZE; x in [0, p).
+const halveKModP = (x: bigint, p: bigint, k: number): bigint => {
+  const mask = (1n << BigInt(k)) - 1n;
+  const lo = x & mask;
+  // m = -lo · p^(-1) (mod 2^k)
+  const negLo = (mask + 1n - lo) & mask;
+  const m = (negLo * P_INV_MOD_2W) & mask;
+  // (x + m·p) is divisible by 2^k by construction
+  return (x + m * p) >> BigInt(k);
+};
+
 const frInv = (a: bigint): bigint => {
   const p = BN254_BASE_FIELD;
   let u = a % p;
@@ -74,13 +131,17 @@ const frInv = (a: bigint): bigint => {
   for (let iter = 0; iter < 1024; iter++) {
     if (u === 1n) return x1 < 0n ? x1 + p : x1;
     if (v === 1n) return x2 < 0n ? x2 + p : x2;
+    // Halve u while even: bulk shift by k = ctz_lo_capped(u), apply
+    // matched mod-p halving to x1.
     while ((u & 1n) === 0n) {
-      u >>= 1n;
-      x1 = (x1 & 1n) === 0n ? x1 >> 1n : (x1 + p) >> 1n;
+      const k = ctzLoCapped(u);
+      u >>= BigInt(k);
+      x1 = halveKModP(x1, p, k);
     }
     while ((v & 1n) === 0n) {
-      v >>= 1n;
-      x2 = (x2 & 1n) === 0n ? x2 >> 1n : (x2 + p) >> 1n;
+      const k = ctzLoCapped(v);
+      v >>= BigInt(k);
+      x2 = halveKModP(x2, p, k);
     }
     if (u >= v) {
       u -= v;

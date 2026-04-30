@@ -33,6 +33,7 @@ import roofline_microbench_shader from "../wgsl/cuzk/roofline_microbench.templat
 import fr_pow_funcs from "../wgsl/field/fr_pow.template.wgsl";
 import {
   compute_misc_params,
+  compute_mod_inverse_pow2,
   gen_p_limbs,
   gen_r_limbs,
   gen_mu_limbs,
@@ -65,6 +66,7 @@ export class ShaderManager {
   public p_limbs: string;
   public r_limbs: string;
   public r_cubed_limbs: string;
+  public p_inv_mod_2w: number;
   public mu_limbs: string;
   public curveConfig: CurveConfig;
   public recompile = "";
@@ -99,6 +101,15 @@ export class ShaderManager {
       r_cubed,
       "r3",
       this.num_words,
+      this.word_size,
+    );
+    // p^(-1) mod 2^WORD_SIZE — fits in a single u32 since WORD_SIZE = 13
+    // (2^13 = 8192). Used by `bigint_halve_k_mod_p` (the m-trick in
+    // fr_inv's CTZ-bulk halving) to compute the unique multiple of p
+    // that, when added to x, makes the bottom k bits zero. See the
+    // commentary on the P_INV_MOD_2W constant in mont_pro_product.
+    this.p_inv_mod_2w = compute_mod_inverse_pow2(
+      this.p,
       this.word_size,
     );
     this.mu_limbs = gen_mu_limbs(this.p, this.num_words, this.word_size);
@@ -146,6 +157,7 @@ export class ShaderManager {
         n0: this.n0,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
+        p_inv_mod_2w: this.p_inv_mod_2w,
         two_pow_chunk_size: this.two_pow_chunk_size,
         index_shift: this.index_shift,
         p_limbs: this.p_limbs,
@@ -199,6 +211,7 @@ export class ShaderManager {
         n0: this.n0,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
+        p_inv_mod_2w: this.p_inv_mod_2w,
         p_limbs: this.p_limbs,
         r_limbs: this.r_limbs,
         mu_limbs: this.mu_limbs,
@@ -355,6 +368,7 @@ export class ShaderManager {
         r_limbs: this.r_limbs,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
+        p_inv_mod_2w: this.p_inv_mod_2w,
         index_shift: this.index_shift,
         workgroup_size,
         num_columns: num_csr_cols,
@@ -397,6 +411,7 @@ export class ShaderManager {
         r_cubed_limbs: this.r_cubed_limbs,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
+        p_inv_mod_2w: this.p_inv_mod_2w,
         recompile: this.recompile,
       },
       {
@@ -432,6 +447,7 @@ export class ShaderManager {
         r_cubed_limbs: this.r_cubed_limbs,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
+        p_inv_mod_2w: this.p_inv_mod_2w,
         num_sub_wgs,
         recompile: this.recompile,
       },
@@ -500,6 +516,7 @@ export class ShaderManager {
         r_limbs: this.r_limbs,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
+        p_inv_mod_2w: this.p_inv_mod_2w,
         recompile: this.recompile,
       },
       {
@@ -529,6 +546,7 @@ export class ShaderManager {
         r_limbs: this.r_limbs,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
+        p_inv_mod_2w: this.p_inv_mod_2w,
         recompile: this.recompile,
       },
       {
@@ -562,6 +580,7 @@ export class ShaderManager {
         r_cubed_limbs: this.r_cubed_limbs,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
+        p_inv_mod_2w: this.p_inv_mod_2w,
         recompile: this.recompile,
       },
       {
@@ -597,6 +616,7 @@ export class ShaderManager {
         r_limbs: this.r_limbs,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
+        p_inv_mod_2w: this.p_inv_mod_2w,
         recompile: this.recompile,
       },
       {
@@ -629,6 +649,7 @@ export class ShaderManager {
         r_limbs: this.r_limbs,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
+        p_inv_mod_2w: this.p_inv_mod_2w,
         recompile: this.recompile,
       },
       {
@@ -660,6 +681,7 @@ export class ShaderManager {
         r_limbs: this.r_limbs,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
+        p_inv_mod_2w: this.p_inv_mod_2w,
         recompile: this.recompile,
       },
       {
@@ -751,6 +773,7 @@ export class ShaderManager {
         r_limbs: this.r_limbs,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
+        p_inv_mod_2w: this.p_inv_mod_2w,
         index_shift: this.index_shift,
         workgroup_size,
         recompile: this.recompile,
@@ -798,6 +821,7 @@ export class ShaderManager {
         r_limbs: this.r_limbs,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
+        p_inv_mod_2w: this.p_inv_mod_2w,
         recompile: this.recompile,
       },
       {
@@ -830,6 +854,7 @@ export class ShaderManager {
         r_limbs: this.r_limbs,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
+        p_inv_mod_2w: this.p_inv_mod_2w,
         mont_inner_reps,
         bw_inner_reps,
       },
