@@ -33,6 +33,7 @@ import {
   precompute_bn254_bases,
   compute_bn254_msm_batch_affine,
   compute_atheonxyz_bn254_msm,
+  type ProfileCapture,
 } from "../submission/submission";
 
 type AlgoId = "noble" | "ffjs" | "bb-st" | "bb-mt" | "atheon" | "this";
@@ -123,6 +124,10 @@ type CellState =
     }
   | { status: "skipped" }
   | { status: "error"; message: string };
+
+// Captured for `this` (WebGPU) only, on the first warm run of each N.
+// Keyed by SizeExp; populated alongside the cell update.
+type ProfileSnapshots = Partial<Record<SizeExp, ProfileCapture>>;
 
 type Grid = Record<AlgoId, Record<SizeExp, CellState>>;
 
@@ -306,6 +311,9 @@ async function runCell(
   size: SizeExp,
   runCount: RunCount,
   onPhase: (phase: string) => void,
+  // For algo === "this", populated on the first (profiled) timed run.
+  // Other algos leave it untouched.
+  profileOut?: { snapshot: ProfileCapture | null },
 ): Promise<CellState> {
   if (!algo.sizes.includes(size)) return { status: "skipped" };
 
@@ -347,13 +355,22 @@ async function runCell(
             const t0 = performance.now();
             // Enable profiling on the first run only — gives one
             // [gpu-profile]/[cpu-phases] dump per cell click without
-            // spamming the console for every iteration.
+            // spamming the console for every iteration. We also
+            // capture the structured profile via `profile_capture` so
+            // the UI can render it in a table below the grid.
+            const capture: ProfileCapture | undefined =
+              i === 0 ? { profile: null } : undefined;
             last = await compute_bn254_msm_batch_affine(
               ctx,
               cached,
               fixture.bufferScalars,
               i === 0,
+              {},
+              capture,
             );
+            if (i === 0 && profileOut !== undefined && capture !== undefined) {
+              profileOut.snapshot = capture;
+            }
             const t1 = performance.now();
             runs.push(t1 - t0);
             if (t1 - budgetStart > TIME_BUDGET_MS) break;
@@ -488,6 +505,11 @@ export const Bn254Grid: React.FC = () => {
   });
   const [busy, setBusy] = useState<string | null>(null);
   const [runCount, setRunCount] = useState<RunCount>(5);
+  // Captured GPU profile / CPU phases / readback decomposition for the
+  // 'this' (WebGPU batch-affine) algorithm only. Populated on the first
+  // (profiled) run of each N. Used to render the breakdown table below
+  // the main grid.
+  const [profiles, setProfiles] = useState<ProfileSnapshots>({});
   const [srs, setSrs] = useState<SrsState>(() =>
     loadedSrs
       ? {
@@ -536,6 +558,24 @@ export const Bn254Grid: React.FC = () => {
     setGrid((g) => ({ ...g, [algo]: { ...g[algo], [size]: cell } }));
   };
 
+  // Run a single cell, opt-in profile capture for the 'this' algorithm,
+  // and merge the captured snapshot into state. Wraps the bare runCell
+  // so callers don't have to repeat the boilerplate at three sites.
+  const runCellAndCapture = async (
+    algo: AlgoSpec,
+    s: SizeExp,
+    onPhase: (phase: string) => void,
+  ): Promise<CellState> => {
+    const profileOut: { snapshot: ProfileCapture | null } | undefined =
+      algo.id === "this" ? { snapshot: null } : undefined;
+    const result = await runCell(algo, s, runCount, onPhase, profileOut);
+    if (profileOut?.snapshot) {
+      const snap = profileOut.snapshot;
+      setProfiles((p) => ({ ...p, [s]: snap }));
+    }
+    return result;
+  };
+
   const runColumn = async (algoId: AlgoId) => {
     if (busy || !ready) return;
     const algo = ALGOS.find((a) => a.id === algoId);
@@ -548,7 +588,7 @@ export const Bn254Grid: React.FC = () => {
           continue;
         }
         setCell(algoId, s, { status: "running", phase: "queued" });
-        const result = await runCell(algo, s, runCount, (phase) =>
+        const result = await runCellAndCapture(algo, s, (phase) =>
           setCell(algoId, s, { status: "running", phase }),
         );
         setCell(algoId, s, result);
@@ -568,7 +608,7 @@ export const Bn254Grid: React.FC = () => {
           continue;
         }
         setCell(algo.id, size, { status: "running", phase: "queued" });
-        const result = await runCell(algo, size, runCount, (phase) =>
+        const result = await runCellAndCapture(algo, size, (phase) =>
           setCell(algo.id, size, { status: "running", phase }),
         );
         setCell(algo.id, size, result);
@@ -589,7 +629,7 @@ export const Bn254Grid: React.FC = () => {
             continue;
           }
           setCell(algo.id, s, { status: "running", phase: "queued" });
-          const result = await runCell(algo, s, runCount, (phase) =>
+          const result = await runCellAndCapture(algo, s, (phase) =>
             setCell(algo.id, s, { status: "running", phase }),
           );
           setCell(algo.id, s, result);
@@ -603,6 +643,7 @@ export const Bn254Grid: React.FC = () => {
   const clearAll = () => {
     if (busy) return;
     setGrid(blankGrid());
+    setProfiles({});
     try {
       localStorage.removeItem(STORAGE_KEY);
     } catch {
@@ -828,6 +869,197 @@ export const Bn254Grid: React.FC = () => {
         <span>
           <span className="text-[#D4FF28]">▢</span> fastest in row
         </span>
+      </div>
+
+      <ProfileBreakdown profiles={profiles} />
+    </div>
+  );
+};
+
+// ---- profile breakdown table ----------------------------------------
+//
+// Renders the top-5 GPU stages, top-5 CPU phases, and the GPU readback
+// decomposition for each N in SIZES. Pulls structured data from the
+// `profiles` state populated by runCellAndCapture for the 'this' algo.
+
+const fmtMs = (ms: number): string =>
+  ms >= 100 ? ms.toFixed(1) : ms >= 10 ? ms.toFixed(2) : ms.toFixed(3);
+
+const ProfileBreakdown: React.FC<{ profiles: ProfileSnapshots }> = ({
+  profiles,
+}) => {
+  const populated = SIZES.filter((s) => profiles[s] !== undefined);
+  if (populated.length === 0) {
+    return (
+      <div className="mt-6 text-xs text-[#F2EEE1]/40">
+        Run the <span className="text-[#D4FF28]">This (WebGPU)</span> column
+        or any of its cells to see the per-stage breakdown.
+      </div>
+    );
+  }
+
+  // Group GPU per-pass entries by stage family (everything before "[")
+  // and sum within each family — same grouping the console
+  // [gpu-profile] block does.
+  const gpuFamilies = (profile: { label: string; ms: number }[]) => {
+    const m = new Map<string, number>();
+    for (const e of profile) {
+      const family = e.label.split("[", 1)[0];
+      m.set(family, (m.get(family) ?? 0) + e.ms);
+    }
+    return Array.from(m.entries())
+      .map(([family, ms]) => ({ family, ms }))
+      .sort((a, b) => b.ms - a.ms);
+  };
+
+  const TOP = 5;
+
+  // Pre-compute the top-5 lists per N and per section.
+  const gpuTop: Record<number, { family: string; ms: number }[]> = {};
+  const cpuTop: Record<number, { label: string; ms: number }[]> = {};
+  const readback: Record<
+    number,
+    { label: string; ms: number; isTotal?: boolean }[]
+  > = {};
+  for (const s of SIZES) {
+    const cap = profiles[s];
+    if (!cap) continue;
+    if (cap.profile) {
+      gpuTop[s] = gpuFamilies(cap.profile).slice(0, TOP);
+    }
+    if (cap.cpu_phases) {
+      cpuTop[s] = cap.cpu_phases.phases.slice(0, TOP);
+    }
+    if (cap.gpu_readback) {
+      const r = cap.gpu_readback;
+      const rows: { label: string; ms: number; isTotal?: boolean }[] = [
+        { label: "gpu_compute_wall", ms: r.gpu_compute_wall, isTotal: true },
+        { label: "  profiled passes", ms: r.profiled_passes_sum },
+        { label: "  untimestamped", ms: r.untimestamped },
+      ];
+      if (r.mapasync_overhead !== undefined) {
+        rows.push({ label: "mapasync_overhead", ms: r.mapasync_overhead });
+      }
+      if (r.readback_total !== undefined) {
+        rows.push({ label: "readback_total", ms: r.readback_total });
+      }
+      readback[s] = rows;
+    }
+  }
+
+  // Pad each section to the same number of rows so the visual columns
+  // align. Empty rows render as a thin spacer.
+  const maxGpuRows = Math.max(...SIZES.map((s) => gpuTop[s]?.length ?? 0));
+  const maxCpuRows = Math.max(...SIZES.map((s) => cpuTop[s]?.length ?? 0));
+  const maxRbRows = Math.max(...SIZES.map((s) => readback[s]?.length ?? 0));
+
+  const renderSection = (
+    title: string,
+    rowCount: number,
+    cellFor: (s: SizeExp, idx: number) => React.ReactNode,
+  ) => (
+    <>
+      <tr className="bg-[#5C1C4C]/20">
+        <td
+          colSpan={1 + SIZES.length}
+          className="px-4 py-2 text-[11px] uppercase tracking-wider text-[#F2EEE1]/70 font-semibold"
+        >
+          {title}
+        </td>
+      </tr>
+      {Array.from({ length: rowCount }, (_, idx) => (
+        <tr
+          key={`${title}-${idx}`}
+          className={idx % 2 === 0 ? "bg-[#2E0700]/40" : "bg-[#2E0700]/30"}
+        >
+          <td className="border-r border-[#5C1C4C]/30 px-3 py-1 text-[11px] text-[#F2EEE1]/50 align-top">
+            #{idx + 1}
+          </td>
+          {SIZES.map((s) => (
+            <td
+              key={s}
+              className="border-r border-[#5C1C4C]/30 px-3 py-1 align-top text-xs"
+            >
+              {cellFor(s, idx)}
+            </td>
+          ))}
+        </tr>
+      ))}
+    </>
+  );
+
+  return (
+    <div className="mt-6">
+      <div className="text-[#F2EEE1]/70 text-sm font-semibold mb-2">
+        WebGPU profile breakdown — top {TOP} per N
+        <span className="text-[#F2EEE1]/40 font-normal ml-2 text-xs">
+          (captured on the first profiled run of each cell)
+        </span>
+      </div>
+      <div className="overflow-x-auto rounded-xl border border-[#5C1C4C]/40 bg-[#2E0700]/60 backdrop-blur shadow-2xl shadow-black/40">
+        <table className="w-full border-collapse text-xs">
+          <thead>
+            <tr>
+              <th className="bg-[#470B00]/80 border-b border-r border-[#5C1C4C]/40 px-3 py-2 text-left text-[#F2EEE1]/60 font-medium uppercase tracking-wider text-[10px]">
+                Rank
+              </th>
+              {SIZES.map((s) => (
+                <th
+                  key={s}
+                  className="bg-[#470B00]/80 border-b border-r border-[#5C1C4C]/40 px-3 py-2 text-left text-[#F2EEE1]/80 font-bold"
+                >
+                  N=2<sup>{s}</sup>
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {renderSection("GPU compute (per-pass families)", maxGpuRows, (s, idx) => {
+              const row = gpuTop[s]?.[idx];
+              if (!row) return <span className="text-[#F2EEE1]/30">—</span>;
+              return (
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="text-[#F2EEE1]/80 font-mono truncate">
+                    {row.family}
+                  </span>
+                  <span className="text-[#D4FF28] font-mono whitespace-nowrap">
+                    {fmtMs(row.ms)} ms
+                  </span>
+                </div>
+              );
+            })}
+            {renderSection("CPU phases", maxCpuRows, (s, idx) => {
+              const row = cpuTop[s]?.[idx];
+              if (!row) return <span className="text-[#F2EEE1]/30">—</span>;
+              return (
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="text-[#F2EEE1]/80 font-mono truncate">
+                    {row.label}
+                  </span>
+                  <span className="text-[#D4FF28] font-mono whitespace-nowrap">
+                    {fmtMs(row.ms)} ms
+                  </span>
+                </div>
+              );
+            })}
+            {renderSection("GPU readback decomposition", maxRbRows, (s, idx) => {
+              const row = readback[s]?.[idx];
+              if (!row) return <span className="text-[#F2EEE1]/30">—</span>;
+              return (
+                <div className="flex items-baseline justify-between gap-2">
+                  <span
+                    className={`font-mono truncate ${row.isTotal ? "text-[#F2EEE1] font-semibold" : "text-[#F2EEE1]/70"}`}
+                  >
+                    {row.label}
+                  </span>
+                  <span className="text-[#D4FF28] font-mono whitespace-nowrap">
+                    {fmtMs(row.ms)} ms
+                  </span>
+                </div>
+              );
+            })}
+          </tbody>
+        </table>
       </div>
     </div>
   );

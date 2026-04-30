@@ -16,6 +16,7 @@ import {
   compute_misc_params,
   gen_p_limbs,
   gen_r_limbs,
+  gen_wgsl_limbs_code,
 } from "../../implementation/cuzk/utils";
 import { BN254_CURVE_CONFIG } from "../../implementation/cuzk/curve_config";
 
@@ -46,6 +47,12 @@ const baseVars = {
   two_pow_word_size: 2 ** cfg.wordSize,
   p_limbs: gen_p_limbs(cfg.baseFieldModulus, params.num_words, cfg.wordSize),
   r_limbs: gen_r_limbs(params.r, params.num_words, cfg.wordSize),
+  r_cubed_limbs: gen_wgsl_limbs_code(
+    (params.r * params.r * params.r) % cfg.baseFieldModulus,
+    "r3",
+    params.num_words,
+    cfg.wordSize,
+  ),
   num_columns: 65536,
   half_num_columns: 32768,
   recompile: "",

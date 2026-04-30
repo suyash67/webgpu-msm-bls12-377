@@ -100,6 +100,43 @@ import {
  */
 
 /**
+ * Profile capture out-parameter shape. Pass an object literal `{}` to
+ * `compute_bn254_msm_batch_affine` (or `compute_curve_msm`) and read the
+ * fields after the await:
+ *
+ *   - `profile`     — raw GPU per-pass timestamps (the same data the
+ *                     console `[gpu-profile]` table groups by family).
+ *   - `cpu_phases`  — CPU-side phase report, sorted entries +
+ *                     `total_wall_ms`. Same data the console
+ *                     `[cpu-phases]` block prints.
+ *   - `gpu_readback`— GPU readback decomposition: ground-truth
+ *                     `gpu_compute_wall` from
+ *                     `device.queue.onSubmittedWorkDone()`, the sum of
+ *                     all profiled passes, the implied untimestamped
+ *                     remainder, and (when available) the
+ *                     `mapAsync`/readback breakdown.
+ *
+ * `cpu_phases` and `gpu_readback` are populated regardless of the
+ * `log_result` flag — they are read off the same internal data the
+ * console block uses, so callers can capture without spamming the
+ * console.
+ */
+export interface ProfileCapture {
+  profile: { label: string; ms: number }[] | null;
+  cpu_phases?: {
+    phases: { label: string; ms: number }[];
+    total_wall_ms: number;
+  };
+  gpu_readback?: {
+    gpu_compute_wall: number;
+    profiled_passes_sum: number;
+    untimestamped: number;
+    mapasync_overhead?: number;
+    readback_total?: number;
+  };
+}
+
+/**
  * Global constants
  */
 const p = base_field_modulus[Curve.BLS12_377];
@@ -224,8 +261,11 @@ export const compute_bn254_msm_batch_affine = async (
     bench_no_store?: boolean;
   } = {},
   // Microbench-only: caller passes `{}` to receive the GPU profile array
-  // in `.profile` after the await.
-  profile_capture?: { profile: { label: string; ms: number }[] | null },
+  // in `.profile` after the await. May also receive CPU phase summary +
+  // GPU readback decomposition in optional fields when `log_result=true`
+  // (these are populated even if console logging is disabled — they are
+  // read from the same internal data the console report uses).
+  profile_capture?: ProfileCapture,
   // BPR stage_1 inner-loop variant. 'legacy' (default) = full add_points
   // with collision check, the production-stable path. 'mixed_safe' =
   // mixed-add for m, full add for g. 'assume_affine' = mixed-add for m
@@ -546,9 +586,10 @@ const compute_curve_msm = async (
   } = {},
   // Microbench-only out-param: when supplied, the field `profile` is
   // populated with the GPU profiler's raw {label, ms}[] report at the
-  // end of the call (or null when timestamp-query is unavailable).
-  // Pass `{}` and read profile_capture.profile after the await.
-  profile_capture?: { profile: { label: string; ms: number }[] | null },
+  // end of the call (or null when timestamp-query is unavailable). The
+  // optional cpu_phases and gpu_readback fields carry the same data the
+  // console reports use, structured for programmatic consumption.
+  profile_capture?: ProfileCapture,
   // BPR stage_1 inner-loop variant. See compute_bn254_msm_batch_affine
   // for the full description. Default 'legacy' (production-stable).
   bpr_inner_loop: "legacy" | "mixed_safe" | "assume_affine" = "legacy",
@@ -648,7 +689,20 @@ const compute_curve_msm = async (
   const commandEncoder = device.createCommandEncoder();
 
   // Per-pass GPU profiler. No-ops if "timestamp-query" isn't supported.
-  const profiler = new Profiler(device);
+  //
+  // Capacity = 320 (= 640 timestamps per QuerySet) is well below Dawn's
+  // ~4096 cap that wedges the device when exceeded. This gives enough
+  // slots to profile every round of the batch-affine SMVP loop at the
+  // worst case (MAX_ROUNDS = 256 at N=2^20) plus the fixed stages,
+  // surfacing the per-round ba_inverse cost that previously hid in
+  // `untimestamped`.
+  //
+  // Slot tally (worst case, N=2^20, batch-affine SMVP):
+  //   ~9 fixed (decompose, transpose_*, ba_init, ba_finalize_×3,
+  //             bpr_1, bpr_2, subtask_reduce)
+  //   + 256 ba_inverse rounds + 8 ba_schedule + 8 ba_apply (sampled)
+  //   = ~281 — under 320 with 39 slots of margin.
+  const profiler = new Profiler(device, 320);
 
   // When debug_trace is requested, we stage-copy intermediate buffers to
   // MAP_READ-usable staging buffers. They accumulate into debug_stagings
@@ -1496,10 +1550,38 @@ const compute_curve_msm = async (
   }
   cpu_timer.phaseFrom("cpu_horner_total", "cpu_horner_begin");
 
+  // Capture CPU phases + GPU readback decomposition for programmatic
+  // consumers. Done unconditionally (cheap — small object copies) so
+  // the UI can render structured tables without paying the console-log
+  // toll. The console report itself is gated on log_result below.
+  const cpu_report_for_capture = cpu_timer.report();
+  if (profile_capture !== undefined) {
+    profile_capture.cpu_phases = {
+      phases: cpu_report_for_capture.phases
+        .slice()
+        .sort((a, b) => b.ms - a.ms),
+      total_wall_ms: cpu_report_for_capture.total_wall_ms,
+    };
+    const findPhase = (label: string): number | undefined =>
+      cpu_report_for_capture.phases.find((p) => p.label === label)?.ms;
+    const gpu_compute_wall = findPhase("gpu_compute_wall");
+    if (
+      gpu_compute_wall !== undefined &&
+      gpu_profiled_total_ms !== undefined
+    ) {
+      profile_capture.gpu_readback = {
+        gpu_compute_wall,
+        profiled_passes_sum: gpu_profiled_total_ms,
+        untimestamped: Math.max(0, gpu_compute_wall - gpu_profiled_total_ms),
+        mapasync_overhead: findPhase("mapasync_overhead"),
+        readback_total: findPhase("readback_total"),
+      };
+    }
+  }
+
   if (log_result) {
-    const cpu_report = cpu_timer.report();
     log_cpu_phase_report(
-      cpu_report,
+      cpu_report_for_capture,
       curveConfig.id,
       input_size,
       gpu_profiled_total_ms,

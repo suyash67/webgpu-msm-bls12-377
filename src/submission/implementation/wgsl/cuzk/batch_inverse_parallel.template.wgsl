@@ -13,18 +13,28 @@
 // workgroup of TPB threads, dropping the per-dispatch cost from ~30 ms
 // to ~1-3 ms at the realistic round sizes we see.
 //
-// MULTI-WORKGROUP MODE. Each workgroup independently inverts a
-// contiguous slice of `pitch` elements: workgroup k processes
-// inputs[k*pitch .. k*pitch + n_k - 1] -> outputs[same range], using
-// prefix[same range] as scratch. The per-workgroup count n_k is read
-// from count_buf[k] (so different workgroups can have different counts);
-// `pitch` is the per-workgroup stride and comes from the uniform.
+// MULTI-WORKGROUP MODE. The dispatch is shaped (NUM_SUB_WGS, 1, T).
+// `wid.z` selects the subtask (count_buf[subtask]) and `wid.x` is the
+// sub-workgroup index inside that subtask (0..NUM_SUB_WGS-1). Each
+// sub-workgroup independently inverts a contiguous slice of length
+// per_sub_chunk = ceil(n / NUM_SUB_WGS), using its own fr_inv. Reasoning:
+//
+//   - Phase A (per-thread fwd) and Phase D (per-thread back-walk) are
+//     sequential per thread with bs = ceil(n / TPB). Splitting each
+//     subtask across W sub-workgroups drops bs by W, giving up to W×
+//     speedup on the dominant per-round latency at large N.
+//
+//   - Each sub-workgroup runs its own fr_inv. fr_invs across sub-WGs
+//     run concurrently on different SMs, so the EXTRA fr_invs cost zero
+//     wall time (gated only by SM occupancy). With T=16 subtasks × W=8
+//     sub-WGs = 128 workgroups in flight, RTX-class GPUs are fully
+//     occupied during the inverse pass.
 //
 // Two clients today:
-//   - SMVP (cross-subtask): pitch = num_columns, n_k = pair_counter[k]
-//     (per-subtask atomic, may differ per subtask), T workgroups.
-//   - Finalize: pitch = half_num_columns, n_k = half_num_columns for
-//     all k (count_buf is pre-populated with T copies), T workgroups.
+//   - SMVP (cross-subtask): pitch = num_columns, count_buf[wid.z] =
+//     pair_counter[wid.z] (per-subtask atomic).
+//   - Finalize: pitch = half_num_columns, count_buf[wid.z] =
+//     half_num_columns for all wid.z (pre-populated by host).
 //
 // Algorithm (Montgomery's batch-inverse trick, two-level):
 //
@@ -70,6 +80,7 @@
 // top.
 
 const TPB: u32 = 64u;
+const NUM_SUB_WGS: u32 = {{ num_sub_wgs }}u;
 
 @group(0) @binding(0)
 var<storage, read> inputs: array<BigInt>;
@@ -104,6 +115,11 @@ var<workgroup> wg_inv_total: BigInt;
 // explicit `workgroupUniformLoad` re-uniforms the value (and acts as
 // an implicit barrier).
 var<workgroup> wg_n: u32;
+// Per-sub-WG element offset into the subtask's slice. Set by tid 0
+// alongside wg_n; broadcast through workgroup memory so every thread
+// agrees on the slice base. (workgroupUniformLoad over wg_n implicitly
+// synchronises this write too, since both are written before the load.)
+var<workgroup> wg_sub_offset: u32;
 
 @compute
 @workgroup_size(64)
@@ -113,23 +129,42 @@ fn main(
 ) {
     let tid = lid.x;
     let pitch = params[0];
+    let subtask_idx = wid.z;
+    let sub_idx = wid.x;
 
-    // Thread 0 reads this workgroup's atomic count; broadcast via wg_n.
-    // workgroupUniformLoad ensures all threads see a uniform `n` and
-    // synchronizes the workgroup before continuing.
+    // Thread 0 reads the subtask's atomic count and the sub-WG's slice
+    // bounds; broadcast via wg_n. workgroupUniformLoad ensures all
+    // threads see a uniform `n` (= this sub-WG's element count) and
+    // synchronises the workgroup before continuing.
     if (tid == 0u) {
-        wg_n = atomicLoad(&count_buf[wid.x]);
+        let total_n = atomicLoad(&count_buf[subtask_idx]);
+        // Split [0, total_n) into NUM_SUB_WGS contiguous chunks. Chunks
+        // are sized ceil(total_n / NUM_SUB_WGS); trailing sub-WGs may
+        // see a shorter (or empty) chunk if total_n isn't a multiple of
+        // NUM_SUB_WGS.
+        let per_sub = (total_n + NUM_SUB_WGS - 1u) / NUM_SUB_WGS;
+        let raw_start = sub_idx * per_sub;
+        let raw_end = raw_start + per_sub;
+        var sub_n: u32 = 0u;
+        if (raw_start < total_n) {
+            var clamped_end = raw_end;
+            if (clamped_end > total_n) { clamped_end = total_n; }
+            sub_n = clamped_end - raw_start;
+        }
+        wg_sub_offset = raw_start;
+        wg_n = sub_n;
     }
     let n = workgroupUniformLoad(&wg_n);
     if (n == 0u) {
         return;
     }
+    let sub_offset_in_subtask = wg_sub_offset;
 
-    // Each workgroup owns a slice of `pitch` elements at offset
-    // wid.x * pitch (regardless of how many slots it actually filled —
-    // the count n_k may be < pitch, but slot positions are dense from
-    // 0..n_k-1 within the slice).
-    let slice_offset = wid.x * pitch;
+    // Subtask owns a slice of `pitch` elements at offset
+    // subtask_idx * pitch. This sub-WG owns
+    // [subtask_offset + sub_offset_in_subtask,
+    //  subtask_offset + sub_offset_in_subtask + n).
+    let slice_offset = subtask_idx * pitch + sub_offset_in_subtask;
 
     // Block size = ceil(n / TPB). Last thread may have a shorter chunk.
     let bs = (n + TPB - 1u) / TPB;

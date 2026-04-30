@@ -34,13 +34,26 @@ import {
   execute_pipeline_indirect,
 } from "./gpu";
 
-// Per-stage profiling budgets for the per-round loop. Picked together
-// with the fixed-stage budget elsewhere in the MSM so the total fits
-// under the Profiler's 64-stage cap on this hardware. `ba_inverse`
-// gets enough slots to cover every active round at every benchmark
-// size we test (N=2^16..2^18); the others stay at 8 samples since
-// their per-round cost is stable.
-export const PROFILE_INVERSE_ROUNDS = 38;
+// Per-stage profiling budgets for the per-round loop. Sized to cover
+// every active round at every benchmark size, including N=2^20 where
+// MAX_ROUNDS=256. The Profiler is constructed with capacity=320 in
+// submission.ts to fit this budget plus ~10 fixed stages with 39 slots
+// of margin (well below Dawn's ~4096-per-QuerySet hard cap).
+//
+// Why every round, not just samples:
+//   The previous PROFILE_INVERSE_ROUNDS=38 setting left 218 of 256
+//   inverse rounds unprofiled at N=2^20. Their cost was visible only as
+//   ~500 ms of `untimestamped` in the readback decomposition — useful
+//   for "where is time going?" but invisible when the table aggregated
+//   ba_inverse[r=*] into a family row showing only the sampled subset's
+//   sum (~200 ms). Sampling every round makes the family-row sum the
+//   true total, so optimization-priority decisions stop flying blind.
+//
+// `ba_schedule` and `ba_apply` keep their 8-round samples — they have
+// stable per-round costs (schedule is full-work every round; apply
+// scales with max pair count, captured by indirect dispatch's X dim
+// already). Sampling 8 of them is representative.
+export const PROFILE_INVERSE_ROUNDS = 256;
 export const PROFILE_SCHEDULE_ROUNDS = 8;
 export const PROFILE_APPLY_ROUNDS = 8;
 
@@ -242,6 +255,15 @@ export const smvp_batch_affine_gpu = async (
   const apply_workgroup_size = 256;
   const finalize_workgroup_size_default = 256;
 
+  // Inverse pass parallelism: each subtask's pair pool is split across
+  // NUM_SUB_WGS_PER_SUBTASK contiguous slices, with one workgroup of
+  // TPB=64 threads inverting each slice independently (its own fr_inv).
+  // Drops per-thread sequential bs by W× → W× faster Phase A/D at large
+  // N. The W extra fr_invs run concurrently across SMs (zero wall-time
+  // cost). W=8 keeps SM occupancy high (T=16 × W=8 = 128 in-flight
+  // workgroups, matching RTX-class GPU SM counts).
+  const NUM_SUB_WGS_PER_SUBTASK = 8;
+
   const init_shader = shaderManager.gen_batch_affine_init_shader(
     init_workgroup_size,
   );
@@ -250,10 +272,11 @@ export const smvp_batch_affine_gpu = async (
   );
   const dispatch_args_shader =
     shaderManager.gen_batch_affine_dispatch_args_shader();
-  // Parallel two-level-scan batch inverse — single workgroup of 64
-  // threads cooperating, replaces the previous single-threaded variant
-  // that contributed ~3.9 s of serial GPU work per MSM at N=2^16.
-  const inverse_shader = shaderManager.gen_batch_inverse_parallel_shader();
+  // Multi-workgroup batch-inverse (W sub-WGs per subtask). See
+  // batch_inverse_parallel.template.wgsl for the algorithm.
+  const inverse_shader = shaderManager.gen_batch_inverse_parallel_shader(
+    NUM_SUB_WGS_PER_SUBTASK,
+  );
   const apply_shader = shaderManager.gen_batch_affine_apply_scatter_shader(
     apply_workgroup_size,
   );
@@ -459,10 +482,11 @@ export const smvp_batch_affine_gpu = async (
   );
 
   // Dispatch-args kernel uniform: (num_subtasks, apply_workgroup_size,
-  // sched_x_groups, 0). sched_x_groups is the full-X dim for ba_schedule;
-  // dispatch_args writes this verbatim into schedule's next-round arg
-  // triple unless max_count==0 in which case it writes 0 to elide the
-  // dispatch.
+  // sched_x_groups, num_sub_wgs_per_subtask). sched_x_groups is the
+  // full-X dim for ba_schedule; dispatch_args writes this verbatim into
+  // schedule's next-round arg triple unless max_count==0, in which case
+  // it writes 0 to elide the dispatch. num_sub_wgs is the inverse
+  // dispatch's X dim (0 when no work, W otherwise).
   const sched_x_groups = Math.ceil(num_columns / schedule_workgroup_size);
   const dispatch_args_ub = acquire_ub(
     "dispatch_args_ub",
@@ -470,7 +494,7 @@ export const smvp_batch_affine_gpu = async (
       num_subtasks,
       apply_workgroup_size,
       sched_x_groups,
-      0,
+      NUM_SUB_WGS_PER_SUBTASK,
     ]),
   );
 
@@ -706,37 +730,38 @@ export const smvp_batch_affine_gpu = async (
   // dispatch_args BEFORE inverse/apply read them in the same round,
   // so initial values don't matter.
   const initial_args = new Uint32Array([
-    sched_x_groups, 1, num_subtasks, // schedule (read by round 0)
-    0, 0, 0,                         // inverse  (written before read each round)
-    0, 0, 0,                         // apply    (written before read each round)
+    sched_x_groups, 1, num_subtasks,             // schedule (read by round 0)
+    0, 0, 0,                                     // inverse  (written before read each round)
+    0, 0, 0,                                     // apply    (written before read each round)
   ]);
   device.queue.writeBuffer(dispatch_args_sb, 0, initial_args.buffer);
 
   // Per-stage profiling budgets (kept in sync with PROFILE_*_ROUNDS
-  // exports below). Rationale, given the 64-stage Dawn QuerySet cap:
+  // exports above). The Profiler is constructed in submission.ts with
+  // capacity=320 — well below Dawn's ~4096-per-QuerySet hard cap that
+  // wedges the device when exceeded.
   //
-  //   * Fixed stages outside this loop (decompose + transpose×2 +
-  //     ba_init + finalize×3 + bpr×2 + subtask_reduce) consume ~10
-  //     slots. That leaves 54 slots for round-loop profiling.
-  //
-  //   * `ba_inverse` is the dominant per-round cost AND the one that
-  //     varies most as bucket cursors advance. It gets the largest
-  //     budget so we capture the full active-round curve. With
-  //     `PROFILE_INVERSE_ROUNDS = 38`, we cover every active round at
-  //     N=2^18 (max bucket depth ~36), ALL rounds at N≤2^17, and have
-  //     2 spare slots of buffer at N=2^18.
+  //   * `ba_inverse` is profiled on EVERY round (PROFILE_INVERSE_ROUNDS
+  //     = 256 = MAX_ROUNDS at N=2^20). The per-round labels group under
+  //     the `ba_inverse` family in the report, so the family row sum is
+  //     the TRUE total ba_inverse cost. Previously we sampled only 38
+  //     of 256 rounds at N=2^20; the remaining 218 rounds' cost was
+  //     visible only as ~500 ms of `untimestamped`, which made it look
+  //     like ba_inverse was much cheaper than it actually was.
   //
   //   * `ba_schedule` and `ba_apply` keep 8 sampled rounds each — they
   //     are stable per-round-cost stages (schedule is full-work every
   //     round; apply scales with max pair count, captured by indirect
   //     dispatch's X dim already). 8 samples are representative.
   //
-  //   * `ba_dispatch_args` is no longer profiled — it consistently
-  //     reports 0.00 ms (single-thread, single-workgroup arithmetic),
-  //     so the slot is better spent on `ba_inverse`.
+  //   * `ba_dispatch_args` is not profiled — it consistently reports
+  //     0.00 ms (single-thread, single-workgroup arithmetic), so the
+  //     slot would be wasted.
   //
-  //   * Total round-loop profile slots used = 38 + 8 + 8 = 54. Plus
-  //     ~10 fixed = 64, exactly at cap.
+  //   * Slot tally at worst case (N=2^20): 256 ba_inverse + 8
+  //     ba_schedule + 8 ba_apply = 272 round-loop. Plus ~9 fixed
+  //     (decompose, transpose_*, ba_init, ba_finalize_×3, bpr_1, bpr_2,
+  //     subtask_reduce) = ~281. Capacity=320 leaves 39 slots of margin.
   for (let round = 0; round < MAX_ROUNDS; round++) {
     // Reset all per-subtask pair counters in one clear.
     commandEncoder.clearBuffer(pair_counter_sb, 0, counter_clear_bytes);
@@ -815,16 +840,17 @@ export const smvp_batch_affine_gpu = async (
     profiler?.stage("ba_finalize_collect"),
   );
 
-  // Pass B (batch_inverse): T workgroups in parallel — each handles
-  // one h-element slice (workgroup k inverts pair_delta[k·h..(k+1)·h-1]).
-  // Spreads the inversion across SMs instead of running on a single SM.
+  // Pass B (batch_inverse): (W, 1, T) workgroups in parallel — each
+  // subtask's h-element slice is split across W sub-WGs, each
+  // independently inverting its sub-slice. Same kernel as the round
+  // loop's inverse pass.
   await execute_pipeline(
     commandEncoder,
     inverse_pipe.pipeline,
     finalize_inverse_bg,
+    NUM_SUB_WGS_PER_SUBTASK,
+    1,
     num_subtasks,
-    1,
-    1,
     profiler?.stage("ba_finalize_inverse"),
   );
 

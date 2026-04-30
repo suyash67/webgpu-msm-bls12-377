@@ -36,6 +36,7 @@ import {
   gen_p_limbs,
   gen_r_limbs,
   gen_mu_limbs,
+  gen_wgsl_limbs_code,
 } from "./utils";
 import {
   BLS12_377_CURVE_CONFIG,
@@ -63,6 +64,7 @@ export class ShaderManager {
   public w_mask: number;
   public p_limbs: string;
   public r_limbs: string;
+  public r_cubed_limbs: string;
   public mu_limbs: string;
   public curveConfig: CurveConfig;
   public recompile = "";
@@ -89,6 +91,16 @@ export class ShaderManager {
     this.two_pow_chunk_size = 2 ** chunk_size;
     this.p_limbs = gen_p_limbs(this.p, this.num_words, this.word_size);
     this.r_limbs = gen_r_limbs(this.r, this.num_words, this.word_size);
+    // R^3 mod p — needed by the binary-extended-GCD fr_inv to convert
+    // the native-form result back into Montgomery form via one
+    // montgomery_product. See fr_pow.template.wgsl.
+    const r_cubed = (this.r * this.r * this.r) % this.p;
+    this.r_cubed_limbs = gen_wgsl_limbs_code(
+      r_cubed,
+      "r3",
+      this.num_words,
+      this.word_size,
+    );
     this.mu_limbs = gen_mu_limbs(this.p, this.num_words, this.word_size);
     this.p_bitlength = this.p.toString(2).length;
     this.slack = this.num_words * this.word_size - this.p_bitlength;
@@ -382,6 +394,7 @@ export class ShaderManager {
         n0: this.n0,
         p_limbs: this.p_limbs,
         r_limbs: this.r_limbs,
+        r_cubed_limbs: this.r_cubed_limbs,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
         recompile: this.recompile,
@@ -396,12 +409,18 @@ export class ShaderManager {
     );
   }
 
-  // Parallel Montgomery batch-inverse. Two-level scan in a single
-  // workgroup of 64 threads. Replaces `gen_batch_inverse_shader` for
-  // the SMVP batch-affine pipeline. Same bind-group layout (inputs,
-  // prefix scratch, outputs, atomic count_buf) so the orchestrator
-  // can swap the pipeline in without changing buffer wiring.
-  public gen_batch_inverse_parallel_shader(): string {
+  // Parallel Montgomery batch-inverse. Multi-workgroup mode: dispatch
+  // shape is (NUM_SUB_WGS, 1, T) — each subtask's pair pool is split
+  // into NUM_SUB_WGS contiguous slices, each independently inverted by
+  // one workgroup of TPB=64 threads with its own fr_inv. Drops the
+  // per-thread sequential bs by NUM_SUB_WGS× for Phase A and Phase D,
+  // which dominate per-round latency at large N.
+  //
+  // The W extra fr_invs per round run concurrently across SMs, so they
+  // cost zero wall time. W=8 keeps SM occupancy high (T=16 · W=8 = 128
+  // in-flight workgroups) without wasting fr_inv work in pathological
+  // skew patterns.
+  public gen_batch_inverse_parallel_shader(num_sub_wgs: number): string {
     return mustache.render(
       batch_inverse_parallel_shader,
       {
@@ -410,8 +429,10 @@ export class ShaderManager {
         n0: this.n0,
         p_limbs: this.p_limbs,
         r_limbs: this.r_limbs,
+        r_cubed_limbs: this.r_cubed_limbs,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
+        num_sub_wgs,
         recompile: this.recompile,
       },
       {
@@ -538,6 +559,7 @@ export class ShaderManager {
         n0: this.n0,
         p_limbs: this.p_limbs,
         r_limbs: this.r_limbs,
+        r_cubed_limbs: this.r_cubed_limbs,
         mask: this.mask,
         two_pow_word_size: this.two_pow_word_size,
         recompile: this.recompile,

@@ -41,7 +41,8 @@ import { batchInverse } from "../../implementation/cuzk/batch_affine_bn254";
 //
 // In WGSL this iterates limb-bits using montgomery_product. In
 // native-bigint form the encoding-independent equivalent is plain
-// modular exponentiation by binary expansion of `exp`.
+// modular exponentiation by binary expansion of `exp`. Kept here as a
+// reference oracle for the algebraic invariant `a * fr_inv(a) == 1`.
 const frPow = (base: bigint, exp: bigint): bigint => {
   let result = 1n;
   let b = base % BN254_BASE_FIELD;
@@ -56,8 +57,41 @@ const frPow = (base: bigint, exp: bigint): bigint => {
   return result;
 };
 
-// fr_inv(a) -> a^(p-2) mod p
-const frInv = (a: bigint): bigint => frPow(a, BN254_BASE_FIELD - 2n);
+// fr_inv(a) — line-for-line CPU mirror of the binary extended GCD
+// implementation in fr_pow.template.wgsl.
+//
+// Operates in NATIVE form throughout — the WGSL kernel works in
+// Montgomery form, but the encoding is an isomorphism so any algorithm
+// correct in native form is correct in Montgomery form (the WGSL
+// version handles the encoding via a final montgomery_product against
+// R^3 mod p). Same shape, same termination, same loop bounds.
+const frInv = (a: bigint): bigint => {
+  const p = BN254_BASE_FIELD;
+  let u = a % p;
+  let v = p;
+  let x1 = 1n;
+  let x2 = 0n;
+  for (let iter = 0; iter < 1024; iter++) {
+    if (u === 1n) return x1 < 0n ? x1 + p : x1;
+    if (v === 1n) return x2 < 0n ? x2 + p : x2;
+    while ((u & 1n) === 0n) {
+      u >>= 1n;
+      x1 = (x1 & 1n) === 0n ? x1 >> 1n : (x1 + p) >> 1n;
+    }
+    while ((v & 1n) === 0n) {
+      v >>= 1n;
+      x2 = (x2 & 1n) === 0n ? x2 >> 1n : (x2 + p) >> 1n;
+    }
+    if (u >= v) {
+      u -= v;
+      x1 = bn254BaseField.sub(x1, x2);
+    } else {
+      v -= u;
+      x2 = bn254BaseField.sub(x2, x1);
+    }
+  }
+  throw new Error("frInv: did not converge");
+};
 
 // ---- transcribed from batch_inverse.template.wgsl ----
 

@@ -47,7 +47,7 @@ var<storage, read_write> dispatch_args: array<u32>;
 // params[0] = num_subtasks
 // params[1] = apply_workgroup_size
 // params[2] = sched_x_groups   (= ceil(num_columns / schedule_workgroup_size))
-// params[3] = unused
+// params[3] = num_sub_wgs_per_subtask  (= W; inverse dispatch X dim)
 @group(0) @binding(2)
 var<uniform> params: vec4<u32>;
 
@@ -57,6 +57,7 @@ fn main() {
     let num_subtasks = params[0];
     let apply_wg_size = params[1];
     let sched_x_groups = params[2];
+    let num_sub_wgs = params[3];
 
     var max_count: u32 = 0u;
     for (var i: u32 = 0u; i < num_subtasks; i = i + 1u) {
@@ -74,11 +75,16 @@ fn main() {
     dispatch_args[1] = 1u;
     dispatch_args[2] = num_subtasks;
 
-    // THIS round's inverse: T workgroups when any subtask has work.
-    let inverse_x = select(0u, num_subtasks, any_work);
+    // THIS round's inverse: (W, 1, T) workgroups — W sub-WGs per subtask
+    // splitting each subtask's pair pool into W contiguous slices, each
+    // independently inverted with its own fr_inv. Drops Phase A/D
+    // per-thread sequential cost by W. See batch_inverse_parallel for
+    // the algorithm.
+    let inverse_x = select(0u, num_sub_wgs, any_work);
+    let inverse_z = select(0u, num_subtasks, any_work);
     dispatch_args[3] = inverse_x;
     dispatch_args[4] = 1u;
-    dispatch_args[5] = 1u;
+    dispatch_args[5] = inverse_z;
 
     // THIS round's apply: ceil(max_count / wg) X-groups, T Z-groups.
     // Naturally 0 when max_count == 0.

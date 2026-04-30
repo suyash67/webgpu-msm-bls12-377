@@ -57,3 +57,43 @@ fn bigint_eq(x: ptr<function, BigInt>, y: ptr<function, BigInt>) -> bool {
     }
     return true;
 }
+
+fn bigint_is_even(x: ptr<function, BigInt>) -> bool {
+    return ((*x).limbs[0] & 1u) == 0u;
+}
+
+fn bigint_is_one(x: ptr<function, BigInt>) -> bool {
+    if ((*x).limbs[0] != 1u) {
+        return false;
+    }
+    for (var i = 1u; i < NUM_WORDS; i ++) {
+        if ((*x).limbs[i] != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// In-place right shift by 1. The codebase invariant is that each limb is
+// stored in [0, 2^WORD_SIZE), so the LSB of limb[i+1] becomes the MSB
+// (bit WORD_SIZE-1) of new limb[i].
+fn bigint_shr1(x: ptr<function, BigInt>) {
+    let top_bit_pos: u32 = WORD_SIZE - 1u;
+    for (var i = 0u; i < NUM_WORDS - 1u; i ++) {
+        (*x).limbs[i] = ((*x).limbs[i] >> 1u) | (((*x).limbs[i + 1u] & 1u) << top_bit_pos);
+    }
+    (*x).limbs[NUM_WORDS - 1u] = (*x).limbs[NUM_WORDS - 1u] >> 1u;
+}
+
+fn bigint_gte(x: ptr<function, BigInt>, y: ptr<function, BigInt>) -> bool {
+    for (var idx = 0u; idx < NUM_WORDS; idx ++) {
+        let i = NUM_WORDS - 1u - idx;
+        if ((*x).limbs[i] > (*y).limbs[i]) {
+            return true;
+        }
+        if ((*x).limbs[i] < (*y).limbs[i]) {
+            return false;
+        }
+    }
+    return true;
+}
