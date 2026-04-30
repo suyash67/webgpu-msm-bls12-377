@@ -37,18 +37,34 @@
 // Single workgroup of 1 thread; runs once per round between schedule and
 // inverse. Negligible cost (one tiny dispatch + a T-element scan over
 // pair_counter), even at MAX_ROUNDS = 256.
+//
+// Also forwards each subtask's pair_counter value into round_count and
+// zeroes pair_counter back in the same scan. Why this fold:
+//
+//   - inverse and apply read the per-subtask count; previously they
+//     read pair_counter directly via atomicLoad.
+//   - schedule's atomicAdd needs pair_counter to start each round at 0,
+//     which used to be done by a per-round commandEncoder.clearBuffer
+//     (256 invocations at N=2^20).
+//   - Folding the read+forward+zero into this one-thread kernel
+//     eliminates that clearBuffer entirely (256 → 0 at N=2^20). The
+//     extra writes are negligible against the per-round work and
+//     happen during a kernel that was already running.
 
 @group(0) @binding(0)
-var<storage, read_write> count_buf: array<atomic<u32>>;
+var<storage, read_write> pair_counter: array<atomic<u32>>;
 
 @group(0) @binding(1)
+var<storage, read_write> round_count: array<atomic<u32>>;
+
+@group(0) @binding(2)
 var<storage, read_write> dispatch_args: array<u32>;
 
 // params[0] = num_subtasks
 // params[1] = apply_workgroup_size
 // params[2] = sched_x_groups   (= ceil(num_columns / schedule_workgroup_size))
 // params[3] = num_sub_wgs_per_subtask  (= W; inverse dispatch X dim)
-@group(0) @binding(2)
+@group(0) @binding(3)
 var<uniform> params: vec4<u32>;
 
 @compute
@@ -61,10 +77,17 @@ fn main() {
 
     var max_count: u32 = 0u;
     for (var i: u32 = 0u; i < num_subtasks; i = i + 1u) {
-        let n = atomicLoad(&count_buf[i]);
+        let n = atomicLoad(&pair_counter[i]);
         if (n > max_count) {
             max_count = n;
         }
+        // Forward to round_count (read by THIS round's inverse + apply)
+        // and zero pair_counter (used as atomicAdd target by NEXT round's
+        // schedule). The forwarding step decouples the schedule and
+        // inverse/apply readers — schedule writes pair_counter, inverse
+        // and apply read round_count.
+        atomicStore(&round_count[i], n);
+        atomicStore(&pair_counter[i], 0u);
     }
     let any_work = max_count > 0u;
 

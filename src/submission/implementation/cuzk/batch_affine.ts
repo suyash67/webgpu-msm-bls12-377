@@ -184,8 +184,16 @@ export const smvp_batch_affine_gpu = async (
   const pair_inv_sb = acquire_ws("pair_inv", pair_buf_size);
   const pair_prefix_sb = acquire_ws("pair_prefix", pair_buf_size);
   const pair_target_meta_sb = acquire_ws("pair_target_meta", pool_capacity * 8); // vec2<u32>
-  // Per-subtask atomic counters. cleared between rounds.
+  // Per-subtask atomic counters. Schedule's atomicAdd target each round.
+  // dispatch_args zeroes this at the end of its T-element scan, so the
+  // value is fresh-zero on entry to the NEXT round's schedule — no
+  // separate clearBuffer needed.
   const pair_counter_sb = acquire_ws("pair_counter", num_subtasks * 4);
+  // Per-subtask "frozen" counts forwarded by dispatch_args. Read by
+  // THIS round's inverse + apply. Decouples the schedule writer from
+  // the inverse/apply readers so we can zero pair_counter in dispatch_args
+  // without losing the values inverse/apply still need.
+  const round_count_sb = acquire_ws("round_count", num_subtasks * 4);
   // Indirect-dispatch arg buffer. Layout: 9 u32s (36 B):
   //   args[0..3] = schedule (X, Y, Z)   — for the *next* round
   //   args[3..6] = inverse  (X, Y, Z)   — for *this* round
@@ -419,13 +427,14 @@ export const smvp_batch_affine_gpu = async (
   const dispatch_args_pipe = await compile_pipeline_for(
     device,
     [
-      "storage",  // 0 count_buf (atomic, atomicLoad; T entries)
-      "storage",  // 1 dispatch_args (6 u32s)
-      "uniform",  // 2 params
+      "storage",  // 0 pair_counter (atomic; T entries; read+zero)
+      "storage",  // 1 round_count   (atomic; T entries; write)
+      "storage",  // 2 dispatch_args (9 u32s)
+      "uniform",  // 3 params
     ],
     dispatch_args_shader,
     context,
-    `bn254:batch_affine_dispatch_args:v1:${num_subtasks}:${apply_workgroup_size}`,
+    `bn254:batch_affine_dispatch_args:v2-fwd:${num_subtasks}:${apply_workgroup_size}`,
   );
 
   const finalize_collect_pipe = await compile_pipeline_for(
@@ -607,15 +616,21 @@ export const smvp_batch_affine_gpu = async (
     schedule_ub,
   ]);
 
-  const inverse_bg = acquire_bg("inverse_bg", inverse_pipe.layout, [
+  // Inverse and apply now read round_count (forwarded by dispatch_args)
+  // instead of pair_counter directly. Schedule still writes pair_counter
+  // via atomicAdd; dispatch_args bridges the two by copying then zeroing.
+  // Cache suffix bumped to "v2" so we don't accidentally reuse a cached
+  // bind group from the pre-fold v1 layout (same buffer count, different
+  // semantics — the v2 suffix tags the new wiring explicitly).
+  const inverse_bg = acquire_bg("inverse_bg:v2", inverse_pipe.layout, [
     pair_delta_sb,
     pair_prefix_sb,
     pair_inv_sb,
-    pair_counter_sb,
+    round_count_sb,
     inverse_smvp_ub,
   ]);
 
-  const apply_bg = acquire_bg("apply_bg", apply_pipe.layout, [
+  const apply_bg = acquire_bg("apply_bg:v2", apply_pipe.layout, [
     all_csc_val_idxs_sb,
     point_x_sb,
     point_y_sb,
@@ -623,17 +638,19 @@ export const smvp_batch_affine_gpu = async (
     running_y_sb,
     pair_target_meta_sb,
     pair_inv_sb,
-    pair_counter_sb,
+    round_count_sb,
     apply_ub,
   ]);
 
   // Bind group cache must be keyed on W too: it points at
-  // dispatch_args_ub, which is now W-suffixed (different W → different
-  // GPUBuffer identity → different bind group).
+  // dispatch_args_ub, which is W-suffixed (different W → different
+  // GPUBuffer identity → different bind group). Suffix bumped to v2:
+  // the bind group now binds 4 buffers (pair_counter + round_count +
+  // dispatch_args + ub) instead of 3.
   const dispatch_args_bg = acquire_bg(
-    `dispatch_args_bg:w${NUM_SUB_WGS_PER_SUBTASK}`,
+    `dispatch_args_bg:v2:w${NUM_SUB_WGS_PER_SUBTASK}`,
     dispatch_args_pipe.layout,
-    [pair_counter_sb, dispatch_args_sb, dispatch_args_ub],
+    [pair_counter_sb, round_count_sb, dispatch_args_sb, dispatch_args_ub],
   );
 
   // Single bind groups for collect and apply — finalize runs as one
@@ -753,6 +770,14 @@ export const smvp_batch_affine_gpu = async (
   // dispatchWorkgroupsIndirect.
   const counter_clear_bytes = num_subtasks * 4;
 
+  // Single startup clear of pair_counter. In steady-state every prior
+  // MSM call's last dispatch_args zeroed pair_counter at the end of
+  // its T-element scan — but for a cold persistent buffer (or a
+  // brand-new context), that guarantee doesn't hold. One clearBuffer
+  // here costs ~one dispatch's worth of latency vs MAX_ROUNDS=256
+  // clears under the prior policy.
+  commandEncoder.clearBuffer(pair_counter_sb, 0, counter_clear_bytes);
+
   // Pre-seed dispatch_args with round 0's schedule arg triple. Round 0
   // schedule must run full size — there's no previous round whose
   // pair_counter could tell us otherwise. From round 1 onward, the
@@ -790,8 +815,9 @@ export const smvp_batch_affine_gpu = async (
   //     (decompose, transpose_*, ba_init, ba_finalize_×3, bpr_1, bpr_2,
   //     subtask_reduce) = ~777. Capacity=800 leaves 23 slots of margin.
   for (let round = 0; round < MAX_ROUNDS; round++) {
-    // Reset all per-subtask pair counters in one clear.
-    commandEncoder.clearBuffer(pair_counter_sb, 0, counter_clear_bytes);
+    // pair_counter starts each round at zero — guaranteed by the
+    // previous round's dispatch_args atomicStore(pair_counter, 0u),
+    // and by the single startup clearBuffer above for round 0.
 
     const sample_schedule = round < PROFILE_SCHEDULE_ROUNDS;
     const sample_inverse = round < PROFILE_INVERSE_ROUNDS;
