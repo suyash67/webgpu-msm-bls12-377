@@ -696,19 +696,25 @@ const compute_curve_msm = async (
 
   // Per-pass GPU profiler. No-ops if "timestamp-query" isn't supported.
   //
-  // Capacity = 320 (= 640 timestamps per QuerySet) is well below Dawn's
+  // Capacity = 800 (= 1600 timestamps per QuerySet) is well below Dawn's
   // ~4096 cap that wedges the device when exceeded. This gives enough
-  // slots to profile every round of the batch-affine SMVP loop at the
-  // worst case (MAX_ROUNDS = 256 at N=2^20) plus the fixed stages,
-  // surfacing the per-round ba_inverse cost that previously hid in
-  // `untimestamped`.
+  // slots to profile EVERY round of EVERY family in the batch-affine
+  // SMVP loop at worst case (MAX_ROUNDS = 256 at N=2^20).
   //
   // Slot tally (worst case, N=2^20, batch-affine SMVP):
   //   ~9 fixed (decompose, transpose_*, ba_init, ba_finalize_×3,
   //             bpr_1, bpr_2, subtask_reduce)
-  //   + 256 ba_inverse rounds + 8 ba_schedule + 8 ba_apply (sampled)
-  //   = ~281 — under 320 with 39 slots of margin.
-  const profiler = new Profiler(device, 320);
+  //   + 256 ba_schedule + 256 ba_inverse + 256 ba_apply
+  //   = ~777 — under 800 with 23 slots of margin.
+  //
+  // Why every round of ba_apply / ba_schedule, not just samples:
+  //   The previous PROFILE_APPLY_ROUNDS=8 / PROFILE_SCHEDULE_ROUNDS=8
+  //   left 248 of 256 rounds unprofiled at N=2^20. Their cost (~80-150
+  //   ms combined) hid in `untimestamped`, which made the "ba_apply"
+  //   family row look 30× cheaper than its true total. Sampling every
+  //   round makes the family-row sums correctly reflect total cost so
+  //   optimization-priority decisions stop flying blind.
+  const profiler = new Profiler(device, 800);
 
   // When debug_trace is requested, we stage-copy intermediate buffers to
   // MAP_READ-usable staging buffers. They accumulate into debug_stagings

@@ -35,27 +35,23 @@ import {
 } from "./gpu";
 
 // Per-stage profiling budgets for the per-round loop. Sized to cover
-// every active round at every benchmark size, including N=2^20 where
-// MAX_ROUNDS=256. The Profiler is constructed with capacity=320 in
-// submission.ts to fit this budget plus ~10 fixed stages with 39 slots
-// of margin (well below Dawn's ~4096-per-QuerySet hard cap).
+// every active round of every family at every benchmark size, including
+// N=2^20 where MAX_ROUNDS=256. The Profiler is constructed with
+// capacity=800 in submission.ts to fit this budget plus ~10 fixed
+// stages with 23 slots of margin (well below Dawn's ~4096-per-QuerySet
+// hard cap).
 //
-// Why every round, not just samples:
-//   The previous PROFILE_INVERSE_ROUNDS=38 setting left 218 of 256
-//   inverse rounds unprofiled at N=2^20. Their cost was visible only as
-//   ~500 ms of `untimestamped` in the readback decomposition — useful
-//   for "where is time going?" but invisible when the table aggregated
-//   ba_inverse[r=*] into a family row showing only the sampled subset's
-//   sum (~200 ms). Sampling every round makes the family-row sum the
-//   true total, so optimization-priority decisions stop flying blind.
-//
-// `ba_schedule` and `ba_apply` keep their 8-round samples — they have
-// stable per-round costs (schedule is full-work every round; apply
-// scales with max pair count, captured by indirect dispatch's X dim
-// already). Sampling 8 of them is representative.
+// Why every round of every family, not just samples:
+//   At N=2^20 the post-T1.b/c profile showed `ba_apply` at 24.84 ms
+//   and `ba_schedule` at 8.32 ms — but those were the first 8 of 256
+//   rounds. The remaining 248 rounds of each (~80-150 ms combined)
+//   hid in `untimestamped`, which made the `ba_apply` family row look
+//   30× cheaper than its true total. Sampling every round keeps the
+//   family-row sum honest so optimization-priority decisions stop
+//   flying blind.
 export const PROFILE_INVERSE_ROUNDS = 256;
-export const PROFILE_SCHEDULE_ROUNDS = 8;
-export const PROFILE_APPLY_ROUNDS = 8;
+export const PROFILE_SCHEDULE_ROUNDS = 256;
+export const PROFILE_APPLY_ROUNDS = 256;
 
 const numbers_to_u8s = (values: number[]): Uint8Array => {
   const buf = new Uint8Array(values.length * 4);
@@ -778,27 +774,21 @@ export const smvp_batch_affine_gpu = async (
   // capacity=320 — well below Dawn's ~4096-per-QuerySet hard cap that
   // wedges the device when exceeded.
   //
-  //   * `ba_inverse` is profiled on EVERY round (PROFILE_INVERSE_ROUNDS
-  //     = 256 = MAX_ROUNDS at N=2^20). The per-round labels group under
-  //     the `ba_inverse` family in the report, so the family row sum is
-  //     the TRUE total ba_inverse cost. Previously we sampled only 38
-  //     of 256 rounds at N=2^20; the remaining 218 rounds' cost was
-  //     visible only as ~500 ms of `untimestamped`, which made it look
-  //     like ba_inverse was much cheaper than it actually was.
-  //
-  //   * `ba_schedule` and `ba_apply` keep 8 sampled rounds each — they
-  //     are stable per-round-cost stages (schedule is full-work every
-  //     round; apply scales with max pair count, captured by indirect
-  //     dispatch's X dim already). 8 samples are representative.
+  //   * All three round-loop families (`ba_schedule`, `ba_inverse`,
+  //     `ba_apply`) are profiled on EVERY round. The per-round labels
+  //     group under the family in the report, so the family-row sum is
+  //     the TRUE total cost. Previously schedule/apply were sampled
+  //     8/256 — the missing 248 rounds (~80-150 ms combined at N=2^20)
+  //     hid in `untimestamped`.
   //
   //   * `ba_dispatch_args` is not profiled — it consistently reports
   //     0.00 ms (single-thread, single-workgroup arithmetic), so the
   //     slot would be wasted.
   //
-  //   * Slot tally at worst case (N=2^20): 256 ba_inverse + 8
-  //     ba_schedule + 8 ba_apply = 272 round-loop. Plus ~9 fixed
+  //   * Slot tally at worst case (N=2^20): 256 ba_schedule + 256
+  //     ba_inverse + 256 ba_apply = 768 round-loop. Plus ~9 fixed
   //     (decompose, transpose_*, ba_init, ba_finalize_×3, bpr_1, bpr_2,
-  //     subtask_reduce) = ~281. Capacity=320 leaves 39 slots of margin.
+  //     subtask_reduce) = ~777. Capacity=800 leaves 23 slots of margin.
   for (let round = 0; round < MAX_ROUNDS; round++) {
     // Reset all per-subtask pair counters in one clear.
     commandEncoder.clearBuffer(pair_counter_sb, 0, counter_clear_bytes);
