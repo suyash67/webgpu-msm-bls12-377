@@ -170,7 +170,12 @@ const validateWgsl = (
       expectValid("bn254-ba-schedule", sm_bn254.gen_batch_affine_schedule_shader(WORKGROUP_SIZE));
       expectValid("bn254-ba-dispatch-args", sm_bn254.gen_batch_affine_dispatch_args_shader());
       expectValid("bn254-ba-apply-scatter", sm_bn254.gen_batch_affine_apply_scatter_shader(WORKGROUP_SIZE));
-      expectValid("bn254-ba-inverse-parallel", sm_bn254.gen_batch_inverse_parallel_shader(8));
+      // Validate every W tier the adaptive policy may pick (8 for
+      // N≤2^17, 16 for 2^18..2^19, 32 for N≥2^20). Each value renders
+      // a distinct shader (NUM_SUB_WGS const baked in via Mustache).
+      expectValid("bn254-ba-inverse-parallel-w8", sm_bn254.gen_batch_inverse_parallel_shader(8));
+      expectValid("bn254-ba-inverse-parallel-w16", sm_bn254.gen_batch_inverse_parallel_shader(16));
+      expectValid("bn254-ba-inverse-parallel-w32", sm_bn254.gen_batch_inverse_parallel_shader(32));
       expectValid("bn254-ba-finalize-collect", sm_bn254.gen_batch_affine_finalize_collect_shader(WORKGROUP_SIZE, NUM_COLUMNS));
       expectValid("bn254-ba-finalize-apply", sm_bn254.gen_batch_affine_finalize_apply_shader(WORKGROUP_SIZE, NUM_COLUMNS));
     });
