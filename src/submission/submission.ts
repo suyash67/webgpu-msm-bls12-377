@@ -637,7 +637,13 @@ const compute_curve_msm = async (
   // times the interior of each compute pass). Together they let us tell
   // whether a given MSM call's wall time is limited by CPU host work,
   // transfer, compile, or GPU compute.
-  const cpu_timer = new CpuTimer(log_result);
+  //
+  // Enabled when EITHER `log_result` (console dump) OR `profile_capture`
+  // (structured out-param for the UI) is set. The UI medianises across
+  // runs, so it needs phases populated on every run — not just the first
+  // one where log_result=true. Without this, runs after i=0 produce an
+  // empty phases array, which then medians-to-zero in the breakdown table.
+  const cpu_timer = new CpuTimer(log_result || profile_capture !== undefined);
   cpu_timer.mark("setup_begin");
 
   // Adaptive chunk_size policy. BPR-1 cost scales with T·B = (λ/c)·2^(c-1),
@@ -1366,9 +1372,15 @@ const compute_curve_msm = async (
   // the device. Must run after submit() inside read_from_gpu but before
   // device.destroy() invalidates the readback buffer.
   const profile = await profiler.report();
+  // Sum the per-pass ms regardless of log_result — both the console
+  // dump (gated below) and the structured profile_capture downstream
+  // need this value to compute the readback breakdown.
   let gpu_profiled_total_ms: number | undefined;
+  if (profile) {
+    gpu_profiled_total_ms = profile.reduce((acc, e) => acc + e.ms, 0);
+  }
   if (profile && log_result) {
-    gpu_profiled_total_ms = log_profile_report(profile, curveConfig.id, input_size);
+    log_profile_report(profile, curveConfig.id, input_size);
   }
   if (profile_capture !== undefined) {
     profile_capture.profile = profile;

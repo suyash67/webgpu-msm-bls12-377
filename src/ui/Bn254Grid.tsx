@@ -125,9 +125,11 @@ type CellState =
   | { status: "skipped" }
   | { status: "error"; message: string };
 
-// Captured for `this` (WebGPU) only, on the first warm run of each N.
-// Keyed by SizeExp; populated alongside the cell update.
-type ProfileSnapshots = Partial<Record<SizeExp, ProfileCapture>>;
+// Captured for `this` (WebGPU) only, one entry per timed run after the
+// warm-up. Keyed by SizeExp; the breakdown UI medianises per-stage values
+// across the array so a single noisy run can't shift the displayed
+// number (clock-ramp artefacts on the first one or two runs are common).
+type ProfileSnapshots = Partial<Record<SizeExp, ProfileCapture[]>>;
 
 type Grid = Record<AlgoId, Record<SizeExp, CellState>>;
 
@@ -311,9 +313,11 @@ async function runCell(
   size: SizeExp,
   runCount: RunCount,
   onPhase: (phase: string) => void,
-  // For algo === "this", populated on the first (profiled) timed run.
-  // Other algos leave it untouched.
-  profileOut?: { snapshot: ProfileCapture | null },
+  // For algo === "this", populated with one ProfileCapture per timed run
+  // (after the warm-up). The downstream UI medianises across these to
+  // smooth out first-run noise (GPU clock ramp, instruction-cache cold,
+  // pipeline-state warm-up). Other algos leave it untouched.
+  profileOut?: { snapshots: ProfileCapture[] | null },
 ): Promise<CellState> {
   if (!algo.sizes.includes(size)) return { status: "skipped" };
 
@@ -348,18 +352,18 @@ async function runCell(
             false,
           );
           const runs: number[] = [];
+          const captures: ProfileCapture[] = [];
           let last: { x: bigint; y: bigint } | null = null;
           const budgetStart = performance.now();
           for (let i = 0; i < targetRuns; i++) {
             onPhase(`run ${i + 1}/${targetRuns}`);
             const t0 = performance.now();
-            // Enable profiling on the first run only — gives one
-            // [gpu-profile]/[cpu-phases] dump per cell click without
-            // spamming the console for every iteration. We also
-            // capture the structured profile via `profile_capture` so
-            // the UI can render it in a table below the grid.
-            const capture: ProfileCapture | undefined =
-              i === 0 ? { profile: null } : undefined;
+            // Capture a structured profile every run so the UI can
+            // medianise across them. Console [gpu-profile]/[cpu-phases]
+            // dump still fires only on i=0 to avoid log spam — the
+            // structured `capture` is the source of truth for the
+            // breakdown table.
+            const capture: ProfileCapture = { profile: null };
             last = await compute_bn254_msm_batch_affine(
               ctx,
               cached,
@@ -368,12 +372,13 @@ async function runCell(
               {},
               capture,
             );
-            if (i === 0 && profileOut !== undefined && capture !== undefined) {
-              profileOut.snapshot = capture;
-            }
+            captures.push(capture);
             const t1 = performance.now();
             runs.push(t1 - t0);
             if (t1 - budgetStart > TIME_BUDGET_MS) break;
+          }
+          if (profileOut !== undefined && captures.length > 0) {
+            profileOut.snapshots = captures;
           }
           return {
             status: "done",
@@ -566,12 +571,12 @@ export const Bn254Grid: React.FC = () => {
     s: SizeExp,
     onPhase: (phase: string) => void,
   ): Promise<CellState> => {
-    const profileOut: { snapshot: ProfileCapture | null } | undefined =
-      algo.id === "this" ? { snapshot: null } : undefined;
+    const profileOut: { snapshots: ProfileCapture[] | null } | undefined =
+      algo.id === "this" ? { snapshots: null } : undefined;
     const result = await runCell(algo, s, runCount, onPhase, profileOut);
-    if (profileOut?.snapshot) {
-      const snap = profileOut.snapshot;
-      setProfiles((p) => ({ ...p, [s]: snap }));
+    if (profileOut?.snapshots && profileOut.snapshots.length > 0) {
+      const snaps = profileOut.snapshots;
+      setProfiles((p) => ({ ...p, [s]: snaps }));
     }
     return result;
   };
@@ -888,7 +893,7 @@ const fmtMs = (ms: number): string =>
 const ProfileBreakdown: React.FC<{ profiles: ProfileSnapshots }> = ({
   profiles,
 }) => {
-  const populated = SIZES.filter((s) => profiles[s] !== undefined);
+  const populated = SIZES.filter((s) => (profiles[s]?.length ?? 0) > 0);
   if (populated.length === 0) {
     return (
       <div className="mt-6 text-xs text-[#F2EEE1]/40">
@@ -898,65 +903,187 @@ const ProfileBreakdown: React.FC<{ profiles: ProfileSnapshots }> = ({
     );
   }
 
-  // Group GPU per-pass entries by stage family (everything before "[")
-  // and sum within each family — same grouping the console
-  // [gpu-profile] block does.
-  const gpuFamilies = (profile: { label: string; ms: number }[]) => {
-    const m = new Map<string, number>();
-    for (const e of profile) {
-      const family = e.label.split("[", 1)[0];
-      m.set(family, (m.get(family) ?? 0) + e.ms);
-    }
-    return Array.from(m.entries())
-      .map(([family, ms]) => ({ family, ms }))
+  // Aggregation strategy: for each N, we have an array of ProfileCaptures
+  // (one per timed run). We compute per-run aggregated values (e.g.
+  // family sums for GPU, phase ms for CPU, readback fields), then take
+  // the *median* of those values across runs. This smooths first-run
+  // noise (clock ramp, instruction-cache cold) while still surfacing
+  // sustained shifts from optimisations.
+
+  // GPU per-pass: for each run, group entries by stage family
+  // (everything before "[") and sum. Then median-per-family across runs.
+  const gpuFamiliesMedian = (caps: ProfileCapture[]) => {
+    const perRun = caps
+      .filter((c) => c.profile !== null)
+      .map((c) => {
+        const m = new Map<string, number>();
+        for (const e of c.profile!) {
+          const family = e.label.split("[", 1)[0];
+          m.set(family, (m.get(family) ?? 0) + e.ms);
+        }
+        return m;
+      });
+    if (perRun.length === 0) return [];
+    const families = new Set<string>();
+    for (const m of perRun) for (const k of m.keys()) families.add(k);
+    return Array.from(families)
+      .map((family) => ({
+        family,
+        ms: median(perRun.map((m) => m.get(family) ?? 0)),
+      }))
       .sort((a, b) => b.ms - a.ms);
+  };
+
+  // CPU phases: per-run map { label -> ms }; median per label, sorted desc.
+  const cpuPhasesMedian = (caps: ProfileCapture[]) => {
+    const perRun = caps
+      .filter((c) => c.cpu_phases !== undefined)
+      .map((c) => {
+        const m = new Map<string, number>();
+        for (const p of c.cpu_phases!.phases) m.set(p.label, p.ms);
+        return m;
+      });
+    if (perRun.length === 0) return [];
+    const labels = new Set<string>();
+    for (const m of perRun) for (const k of m.keys()) labels.add(k);
+    return Array.from(labels)
+      .map((label) => ({
+        label,
+        ms: median(perRun.map((m) => m.get(label) ?? 0)),
+      }))
+      .sort((a, b) => b.ms - a.ms);
+  };
+
+  // Readback decomposition: same fixed field set as before; median each.
+  // Order is preserved to match the previous render (gpu_compute_wall
+  // first, then breakdown, then totals).
+  const readbackMedian = (caps: ProfileCapture[]) => {
+    const rs = caps
+      .map((c) => c.gpu_readback)
+      .filter((r): r is NonNullable<ProfileCapture["gpu_readback"]> => r !== undefined);
+    if (rs.length === 0) return [];
+    const med = (vals: (number | undefined)[]): number | undefined => {
+      const defined = vals.filter((v): v is number => v !== undefined);
+      return defined.length > 0 ? median(defined) : undefined;
+    };
+    const rows: { label: string; ms: number; isTotal?: boolean }[] = [];
+    const wall = med(rs.map((r) => r.gpu_compute_wall));
+    if (wall !== undefined) rows.push({ label: "gpu_compute_wall", ms: wall, isTotal: true });
+    const profiled = med(rs.map((r) => r.profiled_passes_sum));
+    if (profiled !== undefined) rows.push({ label: "  profiled passes", ms: profiled });
+    const untimed = med(rs.map((r) => r.untimestamped));
+    if (untimed !== undefined) rows.push({ label: "  untimestamped", ms: untimed });
+    const map = med(rs.map((r) => r.mapasync_overhead));
+    if (map !== undefined) rows.push({ label: "mapasync_overhead", ms: map });
+    const rb = med(rs.map((r) => r.readback_total));
+    if (rb !== undefined) rows.push({ label: "readback_total", ms: rb });
+    return rows;
   };
 
   const TOP = 5;
 
-  // Pre-compute the top-5 lists per N and per section.
-  const gpuTop: Record<number, { family: string; ms: number }[]> = {};
-  const cpuTop: Record<number, { label: string; ms: number }[]> = {};
-  const readback: Record<
-    number,
-    { label: string; ms: number; isTotal?: boolean }[]
-  > = {};
+  // Pre-compute medianised maps per N (full, not just top-5). The row
+  // labels come from the union of "top-5 per N" so the row set is stable
+  // across N — every row label has a slot in every column, and a missing
+  // value just renders as "—".
+  const gpuMap: Record<number, Map<string, number>> = {};
+  const cpuMap: Record<number, Map<string, number>> = {};
+  const rbMap: Record<number, Map<string, number>> = {};
+  // Denominators for percentages — gpu_compute_wall for GPU + readback,
+  // cpu_phases.total_wall_ms for CPU. Median across runs.
+  const gpuWall: Record<number, number> = {};
+  const cpuWall: Record<number, number> = {};
+  // Run-count per N — shown in the header so it's clear how many samples
+  // contributed to the median.
+  const runCountPerN: Record<number, number> = {};
   for (const s of SIZES) {
-    const cap = profiles[s];
-    if (!cap) continue;
-    if (cap.profile) {
-      gpuTop[s] = gpuFamilies(cap.profile).slice(0, TOP);
-    }
-    if (cap.cpu_phases) {
-      cpuTop[s] = cap.cpu_phases.phases.slice(0, TOP);
-    }
-    if (cap.gpu_readback) {
-      const r = cap.gpu_readback;
-      const rows: { label: string; ms: number; isTotal?: boolean }[] = [
-        { label: "gpu_compute_wall", ms: r.gpu_compute_wall, isTotal: true },
-        { label: "  profiled passes", ms: r.profiled_passes_sum },
-        { label: "  untimestamped", ms: r.untimestamped },
-      ];
-      if (r.mapasync_overhead !== undefined) {
-        rows.push({ label: "mapasync_overhead", ms: r.mapasync_overhead });
-      }
-      if (r.readback_total !== undefined) {
-        rows.push({ label: "readback_total", ms: r.readback_total });
-      }
-      readback[s] = rows;
-    }
+    const caps = profiles[s];
+    if (!caps || caps.length === 0) continue;
+    runCountPerN[s] = caps.length;
+    const gSorted = gpuFamiliesMedian(caps);
+    const cSorted = cpuPhasesMedian(caps);
+    const rRows = readbackMedian(caps);
+    gpuMap[s] = new Map(gSorted.map((r) => [r.family, r.ms]));
+    cpuMap[s] = new Map(cSorted.map((r) => [r.label, r.ms]));
+    rbMap[s] = new Map(rRows.map((r) => [r.label, r.ms]));
+    const wall = rbMap[s].get("gpu_compute_wall");
+    if (wall !== undefined) gpuWall[s] = wall;
+    const cpuWalls = caps
+      .map((c) => c.cpu_phases?.total_wall_ms)
+      .filter((v): v is number => v !== undefined);
+    if (cpuWalls.length > 0) cpuWall[s] = median(cpuWalls);
   }
 
-  // Pad each section to the same number of rows so the visual columns
-  // align. Empty rows render as a thin spacer.
-  const maxGpuRows = Math.max(...SIZES.map((s) => gpuTop[s]?.length ?? 0));
-  const maxCpuRows = Math.max(...SIZES.map((s) => cpuTop[s]?.length ?? 0));
-  const maxRbRows = Math.max(...SIZES.map((s) => readback[s]?.length ?? 0));
+  // Build the union of "top-N labels across all N values" for a section.
+  // Sort the union by max ms across N descending — labels that ever spike
+  // appear near the top, while consistently-small labels sink. Stable
+  // ordering: ties broken by the label string.
+  const unionTopLabels = (
+    perN: Record<number, Map<string, number>>,
+    topN: number,
+  ): string[] => {
+    const set = new Set<string>();
+    for (const s of SIZES) {
+      const m = perN[s];
+      if (!m) continue;
+      const sorted = Array.from(m.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, topN)
+        .map(([k]) => k);
+      for (const l of sorted) set.add(l);
+    }
+    return Array.from(set).sort((a, b) => {
+      const aMax = Math.max(...SIZES.map((s) => perN[s]?.get(a) ?? 0));
+      const bMax = Math.max(...SIZES.map((s) => perN[s]?.get(b) ?? 0));
+      if (bMax !== aMax) return bMax - aMax;
+      return a.localeCompare(b);
+    });
+  };
 
+  const gpuRowLabels = unionTopLabels(gpuMap, TOP);
+  const cpuRowLabels = unionTopLabels(cpuMap, TOP);
+  // Readback rows are a fixed decomposition (gpu_compute_wall first, then
+  // its sub-components, then orthogonal totals). No top-N selection.
+  const readbackRowLabels = [
+    "gpu_compute_wall",
+    "  profiled passes",
+    "  untimestamped",
+    "mapasync_overhead",
+    "readback_total",
+  ];
+
+  // Cell renderer: ms in lime, % of denom in muted grey/parens. Right-aligned
+  // so the eye scans the timing column regardless of label length.
+  const fmtCell = (
+    ms: number | undefined,
+    denom: number | undefined,
+  ): React.ReactNode => {
+    if (ms === undefined) return <span className="text-[#F2EEE1]/30">—</span>;
+    const pct = denom !== undefined && denom > 0 ? (ms / denom) * 100 : undefined;
+    return (
+      <div className="flex items-baseline justify-end gap-2">
+        <span className="text-[#D4FF28] font-mono whitespace-nowrap">
+          {fmtMs(ms)} ms
+        </span>
+        {pct !== undefined && (
+          <span className="text-[#F2EEE1]/40 font-mono text-[10px] whitespace-nowrap">
+            ({pct.toFixed(1)}%)
+          </span>
+        )}
+      </div>
+    );
+  };
+
+  // Render one section: a header row + one row per row label, with the
+  // label in column 0 and per-N cells in the remaining columns. `denomFor`
+  // is the per-N percentage denominator (gpu_compute_wall for GPU/readback,
+  // total_wall_ms for CPU); pass () => undefined to suppress percentages.
   const renderSection = (
     title: string,
-    rowCount: number,
-    cellFor: (s: SizeExp, idx: number) => React.ReactNode,
+    rowLabels: string[],
+    valueFor: (s: SizeExp, label: string) => number | undefined,
+    denomFor: (s: SizeExp) => number | undefined,
+    isTotalRow: (label: string) => boolean = () => false,
   ) => (
     <>
       <tr className="bg-[#5C1C4C]/20">
@@ -967,33 +1094,49 @@ const ProfileBreakdown: React.FC<{ profiles: ProfileSnapshots }> = ({
           {title}
         </td>
       </tr>
-      {Array.from({ length: rowCount }, (_, idx) => (
-        <tr
-          key={`${title}-${idx}`}
-          className={idx % 2 === 0 ? "bg-[#2E0700]/40" : "bg-[#2E0700]/30"}
-        >
-          <td className="border-r border-[#5C1C4C]/30 px-3 py-1 text-[11px] text-[#F2EEE1]/50 align-top">
-            #{idx + 1}
+      {rowLabels.length === 0 && (
+        <tr className="bg-[#2E0700]/40">
+          <td
+            colSpan={1 + SIZES.length}
+            className="px-4 py-1 text-[11px] text-[#F2EEE1]/30 italic"
+          >
+            no data
           </td>
-          {SIZES.map((s) => (
-            <td
-              key={s}
-              className="border-r border-[#5C1C4C]/30 px-3 py-1 align-top text-xs"
-            >
-              {cellFor(s, idx)}
-            </td>
-          ))}
         </tr>
-      ))}
+      )}
+      {rowLabels.map((label, idx) => {
+        const total = isTotalRow(label);
+        return (
+          <tr
+            key={`${title}-${label}`}
+            className={idx % 2 === 0 ? "bg-[#2E0700]/40" : "bg-[#2E0700]/30"}
+          >
+            <td
+              className={`border-r border-[#5C1C4C]/30 px-3 py-1 align-top text-xs font-mono whitespace-nowrap ${total ? "text-[#F2EEE1] font-semibold" : "text-[#F2EEE1]/80"}`}
+            >
+              {label}
+            </td>
+            {SIZES.map((s) => (
+              <td
+                key={s}
+                className="border-r border-[#5C1C4C]/30 px-3 py-1 align-top text-xs"
+              >
+                {fmtCell(valueFor(s, label), denomFor(s))}
+              </td>
+            ))}
+          </tr>
+        );
+      })}
     </>
   );
 
   return (
     <div className="mt-6">
       <div className="text-[#F2EEE1]/70 text-sm font-semibold mb-2">
-        WebGPU profile breakdown — top {TOP} per N
+        WebGPU profile breakdown — union of top {TOP} stages per N
         <span className="text-[#F2EEE1]/40 font-normal ml-2 text-xs">
-          (captured on the first profiled run of each cell)
+          (median across all timed runs per N — % of gpu_compute_wall for
+          GPU/readback, % of cpu wall for CPU)
         </span>
       </div>
       <div className="overflow-x-auto rounded-xl border border-[#5C1C4C]/40 bg-[#2E0700]/60 backdrop-blur shadow-2xl shadow-black/40">
@@ -1001,7 +1144,7 @@ const ProfileBreakdown: React.FC<{ profiles: ProfileSnapshots }> = ({
           <thead>
             <tr>
               <th className="bg-[#470B00]/80 border-b border-r border-[#5C1C4C]/40 px-3 py-2 text-left text-[#F2EEE1]/60 font-medium uppercase tracking-wider text-[10px]">
-                Rank
+                Stage
               </th>
               {SIZES.map((s) => (
                 <th
@@ -1009,55 +1152,35 @@ const ProfileBreakdown: React.FC<{ profiles: ProfileSnapshots }> = ({
                   className="bg-[#470B00]/80 border-b border-r border-[#5C1C4C]/40 px-3 py-2 text-left text-[#F2EEE1]/80 font-bold"
                 >
                   N=2<sup>{s}</sup>
+                  {runCountPerN[s] !== undefined && (
+                    <span className="ml-2 font-normal text-[10px] text-[#F2EEE1]/40">
+                      n={runCountPerN[s]}
+                    </span>
+                  )}
                 </th>
               ))}
             </tr>
           </thead>
           <tbody>
-            {renderSection("GPU compute (per-pass families)", maxGpuRows, (s, idx) => {
-              const row = gpuTop[s]?.[idx];
-              if (!row) return <span className="text-[#F2EEE1]/30">—</span>;
-              return (
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="text-[#F2EEE1]/80 font-mono truncate">
-                    {row.family}
-                  </span>
-                  <span className="text-[#D4FF28] font-mono whitespace-nowrap">
-                    {fmtMs(row.ms)} ms
-                  </span>
-                </div>
-              );
-            })}
-            {renderSection("CPU phases", maxCpuRows, (s, idx) => {
-              const row = cpuTop[s]?.[idx];
-              if (!row) return <span className="text-[#F2EEE1]/30">—</span>;
-              return (
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="text-[#F2EEE1]/80 font-mono truncate">
-                    {row.label}
-                  </span>
-                  <span className="text-[#D4FF28] font-mono whitespace-nowrap">
-                    {fmtMs(row.ms)} ms
-                  </span>
-                </div>
-              );
-            })}
-            {renderSection("GPU readback decomposition", maxRbRows, (s, idx) => {
-              const row = readback[s]?.[idx];
-              if (!row) return <span className="text-[#F2EEE1]/30">—</span>;
-              return (
-                <div className="flex items-baseline justify-between gap-2">
-                  <span
-                    className={`font-mono truncate ${row.isTotal ? "text-[#F2EEE1] font-semibold" : "text-[#F2EEE1]/70"}`}
-                  >
-                    {row.label}
-                  </span>
-                  <span className="text-[#D4FF28] font-mono whitespace-nowrap">
-                    {fmtMs(row.ms)} ms
-                  </span>
-                </div>
-              );
-            })}
+            {renderSection(
+              "GPU compute (per-pass families)",
+              gpuRowLabels,
+              (s, label) => gpuMap[s]?.get(label),
+              (s) => gpuWall[s],
+            )}
+            {renderSection(
+              "CPU phases",
+              cpuRowLabels,
+              (s, label) => cpuMap[s]?.get(label),
+              (s) => cpuWall[s],
+            )}
+            {renderSection(
+              "GPU readback decomposition",
+              readbackRowLabels,
+              (s, label) => rbMap[s]?.get(label),
+              (s) => gpuWall[s],
+              (label) => label === "gpu_compute_wall",
+            )}
           </tbody>
         </table>
       </div>
