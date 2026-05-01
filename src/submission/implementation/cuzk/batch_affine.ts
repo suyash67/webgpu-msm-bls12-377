@@ -264,39 +264,9 @@ export const smvp_batch_affine_gpu = async (
   // TPB=64 threads inverting each slice independently (its own fr_inv).
   // Drops per-thread sequential bs by W× → W× faster Phase A/D at large
   // N. The W extra fr_invs run concurrently across SMs (zero wall-time
-  // cost — provided SM occupancy is not the limit).
-  //
-  // Adaptive W. The Phase D back-walk on tid=0 runs ~2·bs mont_products
-  // serially; bs = ceil(per-WG-pairs / 64). At small N each sub-WG's
-  // share of the pair pool is already tiny, so doubling W has nothing
-  // to halve and the per-WG launch overhead dominates. At large N the
-  // back-walk genuinely is the long pole and bigger W is a pure win
-  // until SM occupancy or workgroup-memory pressure caps out.
-  //
-  //   N=2^16: round 0 has ~4K pairs/subtask. W=8 → bs=8, Phase D = 16
-  //           mont_products. W=16 → bs=4, Phase D = 8. Already small;
-  //           launch overhead per extra WG eats the savings → keep W=8.
-  //   N=2^17: ~8K pairs/subtask. W=8 → bs=16. Marginal — keep W=8.
-  //   N=2^18: ~16K pairs/subtask. W=8 → bs=32, Phase D=64.
-  //           W=16 → bs=16, Phase D=32. Worth the upgrade.
-  //   N=2^19: ~32K. W=16 → bs=32, Phase D=64. Worth it.
-  //   N=2^20: ~64K. W=16 → bs=64, Phase D=128.
-  //           W=32 → bs=32, Phase D=64. Worth pushing all the way.
-  //
-  // Workgroup memory unaffected (10 KB regardless of W). Total in-flight
-  // sub-WGs at the largest tier: T=16 × W=32 = 512. RTX-class GPUs have
-  // ~28-128 SMs × ~5-10 resident WGs/SM = 140-1280 — first wave fits,
-  // any overflow queues without functional issue. Inverse_pipeline cache
-  // key already includes input_size so W variations get distinct shader
-  // compiles automatically.
-  let NUM_SUB_WGS_PER_SUBTASK: number;
-  if (input_size >= 1 << 20) {
-    NUM_SUB_WGS_PER_SUBTASK = 32;
-  } else if (input_size >= 1 << 18) {
-    NUM_SUB_WGS_PER_SUBTASK = 16;
-  } else {
-    NUM_SUB_WGS_PER_SUBTASK = 8;
-  }
+  // cost). W=8 keeps SM occupancy high (T=16 × W=8 = 128 in-flight
+  // workgroups, matching RTX-class GPU SM counts).
+  const NUM_SUB_WGS_PER_SUBTASK = 8;
 
   const init_shader = shaderManager.gen_batch_affine_init_shader(
     init_workgroup_size,
@@ -523,12 +493,8 @@ export const smvp_batch_affine_gpu = async (
   // it writes 0 to elide the dispatch. num_sub_wgs is the inverse
   // dispatch's X dim (0 when no work, W otherwise).
   const sched_x_groups = Math.ceil(num_columns / schedule_workgroup_size);
-  // Suffix the cache key with W so that calls at different input_size
-  // (which resolve to different W values for the same num_columns /
-  // num_subtasks) don't share a stale uniform. The other uniforms
-  // here are W-independent so the plain key is fine for them.
   const dispatch_args_ub = acquire_ub(
-    `dispatch_args_ub:w${NUM_SUB_WGS_PER_SUBTASK}`,
+    "dispatch_args_ub",
     numbers_to_u8s([
       num_subtasks,
       apply_workgroup_size,
@@ -642,13 +608,11 @@ export const smvp_batch_affine_gpu = async (
     apply_ub,
   ]);
 
-  // Bind group cache must be keyed on W too: it points at
-  // dispatch_args_ub, which is W-suffixed (different W → different
-  // GPUBuffer identity → different bind group). Suffix bumped to v2:
-  // the bind group now binds 4 buffers (pair_counter + round_count +
-  // dispatch_args + ub) instead of 3.
+  // Suffix bumped to v2 by P2-clear: bind group now binds 4 buffers
+  // (pair_counter + round_count + dispatch_args + ub) instead of 3.
+  // W suffix dropped along with the P1 revert.
   const dispatch_args_bg = acquire_bg(
-    `dispatch_args_bg:v2:w${NUM_SUB_WGS_PER_SUBTASK}`,
+    "dispatch_args_bg:v2",
     dispatch_args_pipe.layout,
     [pair_counter_sb, round_count_sb, dispatch_args_sb, dispatch_args_ub],
   );
