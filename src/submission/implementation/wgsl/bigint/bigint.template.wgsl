@@ -256,3 +256,68 @@ fn bigint_halve_k_mod_p(x: ptr<function, BigInt>, p: ptr<function, BigInt>, k: u
     }
     (*x).limbs[NUM_WORDS - 1u] = ((*x).limbs[NUM_WORDS - 1u] >> k) | ((carry & lo_mask) << bot_shift);
 }
+
+// === 2's complement signed helpers (used by safegcd fr_inv) ===
+//
+// We treat BigInt as a signed integer in two's complement on
+// NUM_WORDS · WORD_SIZE bits (BN254: 20 · 13 = 260 bits). The sign
+// bit is bit (WORD_SIZE-1) of the topmost limb. Operands are in
+// [-2^(W-1), 2^(W-1)) where W = NUM_WORDS·WORD_SIZE = 260.
+//
+// Bernstein-Yang's invariant guarantees |f|, |g| ≤ p < 2^254 throughout
+// the safegcd loop, so the 6-bit sign-headroom (260 - 254) is plenty
+// — no overflow into the sign bit during add/sub.
+
+// True iff x's top bit is set (negative under 2's complement).
+fn bigint_is_neg_2c(x: ptr<function, BigInt>) -> bool {
+    return (((*x).limbs[NUM_WORDS - 1u] >> (WORD_SIZE - 1u)) & 1u) == 1u;
+}
+
+// Bit-exact zero check (zero is unique under 2's complement).
+fn bigint_is_zero(x: ptr<function, BigInt>) -> bool {
+    for (var i = 0u; i < NUM_WORDS; i = i + 1u) {
+        if ((*x).limbs[i] != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// 2's complement add. Wraps modulo 2^(NUM_WORDS·WORD_SIZE); the carry-
+// out is discarded. Sign emerges from the bit pattern of the top limb.
+fn bigint_add_2c(a: ptr<function, BigInt>, b: ptr<function, BigInt>, out: ptr<function, BigInt>) {
+    var carry: u32 = 0u;
+    for (var i = 0u; i < NUM_WORDS; i = i + 1u) {
+        let v: u32 = (*a).limbs[i] + (*b).limbs[i] + carry;
+        (*out).limbs[i] = v & MASK;
+        carry = v >> WORD_SIZE;
+    }
+}
+
+// 2's complement subtract: out ← a - b, computed as a + (~b + 1).
+// `~b` is the per-limb bitwise NOT masked to WORD_SIZE bits, which is
+// the limb-wise representation of the 2's complement negation of b
+// before adding 1.
+fn bigint_sub_2c(a: ptr<function, BigInt>, b: ptr<function, BigInt>, out: ptr<function, BigInt>) {
+    var carry: u32 = 1u;
+    for (var i = 0u; i < NUM_WORDS; i = i + 1u) {
+        let neg_b: u32 = (~(*b).limbs[i]) & MASK;
+        let v: u32 = (*a).limbs[i] + neg_b + carry;
+        (*out).limbs[i] = v & MASK;
+        carry = v >> WORD_SIZE;
+    }
+}
+
+// In-place arithmetic shift right by 1 (sign-preserving). For an EVEN
+// value, equivalent to exact integer division by 2. The safegcd algorithm
+// only invokes this on values it has just guaranteed to be even (g - f
+// when both g and f are odd, or g when g_low = 0), so the no-rounding
+// guarantee holds.
+fn bigint_arith_shr1(x: ptr<function, BigInt>) {
+    let top_bit_pos: u32 = WORD_SIZE - 1u;
+    let sign_bit: u32 = ((*x).limbs[NUM_WORDS - 1u] >> top_bit_pos) & 1u;
+    for (var i = 0u; i < NUM_WORDS - 1u; i = i + 1u) {
+        (*x).limbs[i] = ((*x).limbs[i] >> 1u) | (((*x).limbs[i + 1u] & 1u) << top_bit_pos);
+    }
+    (*x).limbs[NUM_WORDS - 1u] = ((*x).limbs[NUM_WORDS - 1u] >> 1u) | (sign_bit << top_bit_pos);
+}

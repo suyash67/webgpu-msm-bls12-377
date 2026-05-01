@@ -44,8 +44,160 @@ fn get_r_cubed() -> BigInt {
     return r3;
 }
 
-// Field inversion via binary extended GCD with two perf optimisations
-// over the textbook formulation:
+// Field inversion via Bernstein-Yang safegcd (divsteps).
+//
+// Input `a` is in Montgomery form (encoding integer A = a · R mod p).
+// Output is Montgomery form mont(a^(-1)) = a^(-1) · R mod p.
+//
+// The algorithm runs `divstep` repeatedly on a state (δ, f, g, M) where:
+//
+//   - (f, g): signed BigInts in 2's complement on NUM_WORDS·WORD_SIZE
+//     bits. f starts as p (the modulus), g as A. The Bernstein-Yang
+//     invariant guarantees |f|, |g| ≤ p < 2^254 throughout, comfortably
+//     inside the 260-bit signed range (6 spare bits, including the
+//     sign bit, of headroom over 254).
+//
+//   - δ: signed integer driving the step choice. Starts at 1.
+//
+//   - M: 2x2 transformation matrix tracking (initial f, initial g) →
+//     (current f, current g). We only need M[0][1] mod p — call it `v`
+//     — and M[1][1] mod p — call it `r`. Updated in lockstep with f, g
+//     using fr_add/fr_sub/m-trick halve.
+//
+// Each iteration is one of three uniform paths (no inner data-dependent
+// loops, unlike the previous binary-GCD T1.b/c implementation):
+//
+//   SWAP   (δ > 0 ∧ g_low = 1):
+//     (δ, f, g) ← (1 - δ, g, (g - f) / 2)
+//     (v, r) ← (r, halve_mod_p(r - v))
+//
+//   ADD    (g_low = 1 ∧ ¬SWAP):
+//     (δ, g) ← (δ + 1, (g + f) / 2)
+//     r ← halve_mod_p(r + v)
+//
+//   HALVE  (g_low = 0):
+//     (δ, g) ← (δ + 1, g / 2)
+//     r ← halve_mod_p(r)
+//
+// f stays odd throughout: it starts as p (odd), and the only path that
+// updates f is SWAP, which sets f ← g where g_low = 1. So in SWAP and
+// ADD, both f and g are odd → (g ± f) is even → arith_shr1 is exact
+// integer division.
+//
+// At convergence g = 0; f = ±gcd(p, A) = ±1 (A is invertible mod p).
+// Then a^(-1) ≡ sign(f) · v (mod p) — see Section 11 of Bernstein-Yang
+// (https://gcd.cr.yp.to/safegcd-20190413.pdf).
+//
+// Iteration bound: Theorem 11.2 of the paper proves ⌈(49n + 80) / 17⌉
+// iterations suffice for n-bit inputs. For BN254 (n = 254): 737. Cap
+// at 750 for safety.
+//
+// Why safegcd over binary-GCD-with-T1.b/c on a GPU:
+//   - **Uniform per-iteration work.** No nested data-dependent halving
+//     loops; every iteration is one BigInt add/sub + one arith_shr1 +
+//     one fr_add/sub + one halve_mod_p(k=1). The compiler can schedule
+//     instructions tightly without dynamic loop bounds.
+//   - **No top-bound tracking overhead.** Binary-GCD's T1.c paid for
+//     loose upper-bound tracking with extra `recompute_top` scans
+//     after every shift/subtract. safegcd doesn't need them — it
+//     iterates a fixed count.
+//   - **More iterations, simpler iterations.** ~737 vs ~256 outer
+//     iterations, but each iteration here does fewer BigInt-equivalent
+//     ops than the binary-GCD outer iter (which had inner CTZ + bulk-
+//     halve + sub).
+fn fr_inv(a: BigInt) -> BigInt {
+    var f: BigInt = get_p();
+    var g: BigInt = a;
+    var v: BigInt;             // 0 (default-init)
+    var r: BigInt;
+    r.limbs[0] = 1u;           // 1
+    var delta: i32 = 1;
+
+    var p_const: BigInt = get_p();
+
+    var found = false;
+    for (var iter: u32 = 0u; iter < 750u; iter = iter + 1u) {
+        if (bigint_is_zero(&g)) {
+            found = true;
+            break;
+        }
+
+        let g_low: u32 = g.limbs[0] & 1u;
+        let take_swap: bool = (delta > 0) && (g_low == 1u);
+
+        if (take_swap) {
+            // (f, g) ← (g, (g - f) / 2). Both f and g are odd here, so
+            // (g - f) is even and arith_shr1 is exact.
+            var diff: BigInt;
+            bigint_sub_2c(&g, &f, &diff);
+            bigint_arith_shr1(&diff);
+
+            // Save old g before overwriting. f gets old g; g gets diff.
+            var saved_g: BigInt = g;
+            f = saved_g;
+            g = diff;
+            delta = 1 - delta;
+
+            // (v, r) ← (r, halve_mod_p(r - v))
+            var rv_diff: BigInt = fr_sub(&r, &v);
+            bigint_halve_k_mod_p(&rv_diff, &p_const, 1u);
+            v = r;
+            r = rv_diff;
+        } else if (g_low == 1u) {
+            // ADD: g ← (g + f) / 2. Sum is even (f, g both odd).
+            var sum: BigInt;
+            bigint_add_2c(&g, &f, &sum);
+            bigint_arith_shr1(&sum);
+            g = sum;
+            delta = delta + 1;
+
+            // r ← halve_mod_p(r + v)
+            var rv_sum: BigInt = fr_add(&r, &v);
+            bigint_halve_k_mod_p(&rv_sum, &p_const, 1u);
+            r = rv_sum;
+        } else {
+            // HALVE: g_low = 0; just halve g (it's even).
+            bigint_arith_shr1(&g);
+            delta = delta + 1;
+
+            // r ← halve_mod_p(r)
+            bigint_halve_k_mod_p(&r, &p_const, 1u);
+        }
+    }
+
+    // Defensive: if `a` was 0 (or the loop didn't converge for some
+    // reason), return 0. The schedule kernel already filters delta == 0
+    // upstream so a == 0 shouldn't reach us.
+    if (!found) {
+        var zero: BigInt;
+        return zero;
+    }
+
+    // a^(-1) ≡ sign(f) · v (mod p). If f is negative (top bit set in
+    // 2's complement), we want -v mod p = p - v.
+    var inv_native: BigInt = v;
+    if (bigint_is_neg_2c(&f)) {
+        var negated: BigInt;
+        bigint_sub(&p_const, &v, &negated);
+        inv_native = negated;
+    }
+
+    // Convert native → Montgomery form via the standard R^3 trick:
+    //   mont_product(inv_native, R^3) = inv_native · R^3 · R^(-1)
+    //                                 = inv_native · R^2.
+    //   inv_native = a^(-1) · R^(-1) (since input was Montgomery), so
+    //   result = a^(-1) · R = mont(a^(-1)).
+    var r_cubed: BigInt = get_r_cubed();
+    return montgomery_product(&inv_native, &r_cubed);
+}
+
+// Legacy binary-extended-GCD fr_inv. Kept available for A/B comparison
+// against the safegcd path above. Not called by the production kernel
+// — the dispatcher picks `fr_inv` (safegcd). To swap back, rename
+// `fr_inv_bgcd` here to `fr_inv` and rename the safegcd version above
+// to something else.
+//
+// Two perf optimisations on top of the textbook formulation:
 //
 //   * CTZ-bulk halving (T1.b). The textbook "while u even: shr1" inner
 //     loop iterates one bit at a time; instead we read the trailing-zero
@@ -61,29 +213,7 @@ fn get_r_cubed() -> BigInt {
 //     `_top` variants of shr1 / is_one / gte / sub halves the per-op
 //     cost on average across the ~250 outer iterations it takes for
 //     254-bit inputs to converge.
-//
-// Input `a` is in Montgomery form: the BigInt encodes the integer
-//   A = a * R mod p
-// where R = 2^(NUM_WORDS * WORD_SIZE) mod p. Output is also Montgomery
-// form: mont(a^(-1)) = a^(-1) * R mod p.
-//
-// Algorithm:
-//
-//   1. Run binary extended GCD on (A, p) → integer B such that
-//      A * B ≡ 1 (mod p), i.e. B = A^(-1) mod p
-//        = (a*R)^(-1) mod p = a^(-1) * R^(-1) mod p.
-//
-//   2. Convert native → Montgomery via one montgomery_product against
-//      the precomputed constant R^3 mod p:
-//        mont_product(B, R^3) = B * R^3 * R^(-1) mod p
-//                             = B * R^2 mod p
-//                             = (a^(-1) * R^(-1)) * R^2
-//                             = a^(-1) * R = mont(a^(-1)) ✓
-//
-// Loop bound: the standard analysis of Stein's binary GCD on n-bit
-// inputs gives at most 2n outer iterations. For BN254 (p ≈ 254 bits)
-// that's ≤ 508. Capped at 1024 for safety.
-fn fr_inv(a: BigInt) -> BigInt {
+fn fr_inv_bgcd(a: BigInt) -> BigInt {
     var u: BigInt = a;
     var v: BigInt = get_p();
 

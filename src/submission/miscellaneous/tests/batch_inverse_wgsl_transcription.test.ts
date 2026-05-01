@@ -57,33 +57,44 @@ const frPow = (base: bigint, exp: bigint): bigint => {
   return result;
 };
 
-// fr_inv(a) — line-for-line CPU mirror of the optimised binary extended
-// GCD in fr_pow.template.wgsl.
+// fr_inv(a) — line-for-line CPU mirror of the Bernstein-Yang safegcd
+// implementation in fr_pow.template.wgsl.
 //
-// Operates in NATIVE form throughout — the WGSL kernel works in
-// Montgomery form, but the encoding is an isomorphism so any algorithm
-// correct in native form is correct in Montgomery form (the WGSL
-// version handles the encoding via a final montgomery_product against
-// R^3 mod p). Same shape, same termination, same loop bounds.
+// Operates in NATIVE form. The WGSL kernel works in Montgomery form,
+// but the encoding is an isomorphism so any algorithm correct in native
+// form is correct in Montgomery form (the WGSL version handles encoding
+// via a final montgomery_product against R^3 mod p).
 //
-// The WGSL implementation uses two perf optimisations the JS mirror
-// faithfully reproduces:
-//   * CTZ-bulk halving — instead of "while u even: shr1", read the
-//     trailing-zero count of u's low limb and shift by k bits in one
-//     pass. For x1 we use the m-trick: compute m s.t. (x1 + m·p) ≡ 0
-//     (mod 2^k) using p^(-1) mod 2^WORD_SIZE, then halve in one go.
-//   * Limb-bound tracking — cosmetic at the JS level (BigInt arith is
-//     not limb-aware) but matches the WGSL shape.
+// Each iteration is one of three uniform paths matching the WGSL:
 //
-// The CPU mirror deliberately mimics the m-trick path even though
-// plain bigint arithmetic could just halve directly: we want the test
-// to fail if the WGSL m-trick is ever broken.
+//   SWAP   (delta > 0 && g_low == 1):
+//     (delta, f, g) ← (1 - delta, g, (g - f) / 2)
+//     (v, r) ← (r, halveKModP(r - v))
+//
+//   ADD    (g_low == 1, no swap):
+//     (delta, g) ← (delta + 1, (g + f) / 2)
+//     r ← halveKModP(r + v)
+//
+//   HALVE  (g_low == 0):
+//     (delta, g) ← (delta + 1, g / 2)
+//     r ← halveKModP(r)
+//
+// On convergence (g === 0n): a^(-1) ≡ sign(f) · v (mod p).
+//
+// JS bigint arithmetic is signed and arbitrary-precision, so the 2's
+// complement bookkeeping the WGSL needs (sign bit, arithmetic shr1)
+// is implicit here. We rely on:
+//   - bigint & 1n returns 1 for odd (incl. negative odd) values.
+//   - bigint / 2n on EVEN values is exact (matches WGSL arith_shr1).
+//     We never halve an odd value (by algorithmic invariant), so the
+//     truncate-vs-floor difference doesn't bite.
 const WORD_SIZE = 13;
 const TWO_POW_WORD_SIZE = 1n << BigInt(WORD_SIZE);
 const WORD_MASK = TWO_POW_WORD_SIZE - 1n;
 
 // p^(-1) mod 2^WORD_SIZE via Hensel lifting. Same algorithm as
-// `compute_mod_inverse_pow2` in implementation/cuzk/utils.ts.
+// `compute_mod_inverse_pow2` in implementation/cuzk/utils.ts. Used by
+// halveKModP for the m-trick.
 const computePInvMod2w = (p: bigint, bits: number): bigint => {
   const mod = BigInt(1) << BigInt(bits);
   const mask = mod - BigInt(1);
@@ -95,60 +106,51 @@ const computePInvMod2w = (p: bigint, bits: number): bigint => {
 };
 const P_INV_MOD_2W = computePInvMod2w(BN254_BASE_FIELD, WORD_SIZE);
 
-// CTZ in low limb only, capped at WORD_SIZE - 1. Mirrors
-// `bigint_ctz_lo_capped` in bigint.template.wgsl.
-const ctzLoCapped = (x: bigint): number => {
-  const lo = x & WORD_MASK;
-  if (lo === 0n) return WORD_SIZE - 1;
-  let k = 0;
-  let v = lo;
-  while ((v & 1n) === 0n && k < WORD_SIZE - 1) {
-    k += 1;
-    v >>= 1n;
-  }
-  return k;
-};
-
 // Halve x mod p by 2^k in one step using the m-trick. Mirrors
 // `bigint_halve_k_mod_p` in bigint.template.wgsl. k must satisfy
-// 0 < k < WORD_SIZE; x in [0, p).
+// 0 < k <= WORD_SIZE; x in [0, p).
 const halveKModP = (x: bigint, p: bigint, k: number): bigint => {
   const mask = (1n << BigInt(k)) - 1n;
   const lo = x & mask;
-  // m = -lo · p^(-1) (mod 2^k)
   const negLo = (mask + 1n - lo) & mask;
   const m = (negLo * P_INV_MOD_2W) & mask;
-  // (x + m·p) is divisible by 2^k by construction
   return (x + m * p) >> BigInt(k);
 };
 
 const frInv = (a: bigint): bigint => {
   const p = BN254_BASE_FIELD;
-  let u = a % p;
-  let v = p;
-  let x1 = 1n;
-  let x2 = 0n;
-  for (let iter = 0; iter < 1024; iter++) {
-    if (u === 1n) return x1 < 0n ? x1 + p : x1;
-    if (v === 1n) return x2 < 0n ? x2 + p : x2;
-    // Halve u while even: bulk shift by k = ctz_lo_capped(u), apply
-    // matched mod-p halving to x1.
-    while ((u & 1n) === 0n) {
-      const k = ctzLoCapped(u);
-      u >>= BigInt(k);
-      x1 = halveKModP(x1, p, k);
+  let f = p;
+  let g = ((a % p) + p) % p;  // canonical [0, p)
+  let v = 0n;
+  let r = 1n;
+  let delta = 1;
+  for (let iter = 0; iter < 750; iter++) {
+    if (g === 0n) {
+      // f = ±gcd(p, a) = ±1. a^(-1) ≡ sign(f) · v (mod p).
+      const inv = f < 0n ? (p - v) % p : v;
+      return ((inv % p) + p) % p;
     }
-    while ((v & 1n) === 0n) {
-      const k = ctzLoCapped(v);
-      v >>= BigInt(k);
-      x2 = halveKModP(x2, p, k);
-    }
-    if (u >= v) {
-      u -= v;
-      x1 = bn254BaseField.sub(x1, x2);
+    const gLow = Number(g & 1n);
+    const takeSwap = delta > 0 && gLow === 1;
+    if (takeSwap) {
+      const newF = g;
+      const newG = (g - f) / 2n;       // exact: g, f both odd → diff even
+      const newDelta = 1 - delta;
+      const newV = r;
+      const newR = halveKModP(((r - v) % p + p) % p, p, 1);
+      f = newF;
+      g = newG;
+      delta = newDelta;
+      v = newV;
+      r = newR;
+    } else if (gLow === 1) {
+      g = (g + f) / 2n;                // exact: f, g both odd → sum even
+      delta = delta + 1;
+      r = halveKModP((r + v) % p, p, 1);
     } else {
-      v -= u;
-      x2 = bn254BaseField.sub(x2, x1);
+      g = g / 2n;                       // exact: g even
+      delta = delta + 1;
+      r = halveKModP(r, p, 1);
     }
   }
   throw new Error("frInv: did not converge");
