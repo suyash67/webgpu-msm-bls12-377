@@ -256,7 +256,22 @@ export const smvp_batch_affine_gpu = async (
   // ----- Shaders -----
   const init_workgroup_size = 256;
   const schedule_workgroup_size = 256;
-  const apply_workgroup_size = 256;
+  // ba_apply workgroup size. At WG=256, per-round geometry was
+  // `apply_x = ceil(max_count / 256) = 1` for typical max_count ≈ 64-130
+  // pairs/subtask (round 0 at N=2^16..2^20). That leaves 100-200 of the
+  // 256 threads in each WG idle for the entire round. Dropping to WG=64
+  // gives `apply_x = 1..3` with utilisation 80-100% across the
+  // observed max_count range, without inflating launch overhead at
+  // small max_count (still 1 WG per subtask, just 4× smaller).
+  //
+  // Late rounds at large N (max_count = 1..5): WG=64 → 1 WG × 64 × T
+  // threads (~80 active) vs WG=256 → 1 WG × 256 × T (~80 active out of
+  // 4096). Same active count, 4× fewer wasted threads, fewer cycles
+  // spent in idle-thread bookkeeping.
+  //
+  // dispatch_args.params[1] picks this up automatically (it's the
+  // apply_workgroup_size baked into the uniform — see below).
+  const apply_workgroup_size = 64;
   const finalize_workgroup_size_default = 256;
 
   // Inverse pass parallelism: each subtask's pair pool is split across
