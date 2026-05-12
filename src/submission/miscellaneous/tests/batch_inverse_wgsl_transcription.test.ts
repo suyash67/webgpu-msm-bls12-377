@@ -325,7 +325,7 @@ describe("WGSL batch_inverse transcription", () => {
 // thread to derive inv(block_total[tid]), then the back-walk is the
 // standard 2 muls/element batch inverse on the per-block prefix array
 // — block_excl_prefix cancels algebraically within a block.
-const TPB_SIM = 64;
+const TPB_SIM = 80;
 const batchInverseTwoLevelTranscribed = (inputs: bigint[]): bigint[] => {
   const n = inputs.length;
   if (n === 0) return [];
