@@ -72,22 +72,17 @@
 //      = 3N + O(1) per workgroup. Previously 3N + N back-walk muls
 //      (extra mul-by-block_excl_prefix per element) = 4N total.
 //
-// TPB = 96 = exactly 3 Apple-GPU SIMD groups of 32 threads. Workgroup
-// memory: 2 * 96 * sizeof(BigInt) = 15360 bytes (BN254: BigInt = 80
-// bytes), under the WebGPU default maxComputeWorkgroupStorageSize =
-// 16384. Cuts the per-thread sequential Phase A/D length bs =
-// ceil(n / (TPB·W)) by 64/96 = 0.67× vs the original TPB=64.
-//
-// TPB=80 was tried first (12800 B) but slightly regressed on M4 Pro:
-// 80 threads = 2 full SIMD groups + a partial 3rd, wasting half a
-// SIMD group's lanes. 96 = clean 3 groups. Hillis-Steele still works
-// with non-power-of-2 TPB: stride loop runs 1, 2, 4, 8, 16, 32, 64,
-// terminates after 7 passes.
+// TPB = 80 keeps workgroup memory at 2 * 80 * sizeof(BigInt) = 12800
+// bytes (BN254: BigInt = 80 bytes), comfortably under the WebGPU
+// default maxComputeWorkgroupStorageSize = 16384. Cuts the per-thread
+// sequential Phase A/D length bs = ceil(n / (TPB·W)) by 64/80 = 0.8×
+// vs the prior TPB=64. Hillis-Steele still works with non-power-of-2
+// TPB (stride 64 < 80, scan terminates after 7 passes instead of 6).
 //
 // When n == 0 for this workgroup the kernel returns immediately at the
 // top.
 
-const TPB: u32 = 96u;
+const TPB: u32 = 80u;
 const NUM_SUB_WGS: u32 = {{ num_sub_wgs }}u;
 
 @group(0) @binding(0)
@@ -130,7 +125,7 @@ var<workgroup> wg_n: u32;
 var<workgroup> wg_sub_offset: u32;
 
 @compute
-@workgroup_size(96)
+@workgroup_size(80)
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
