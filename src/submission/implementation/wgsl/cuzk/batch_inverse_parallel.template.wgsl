@@ -72,17 +72,14 @@
 //      = 3N + O(1) per workgroup. Previously 3N + N back-walk muls
 //      (extra mul-by-block_excl_prefix per element) = 4N total.
 //
-// TPB = 80 keeps workgroup memory at 2 * 80 * sizeof(BigInt) = 12800
+// TPB = 64 keeps workgroup memory at 2 * 64 * sizeof(BigInt) = 10240
 // bytes (BN254: BigInt = 80 bytes), comfortably under the WebGPU
-// default maxComputeWorkgroupStorageSize = 16384. Cuts the per-thread
-// sequential Phase A/D length bs = ceil(n / (TPB·W)) by 64/80 = 0.8×
-// vs the prior TPB=64. Hillis-Steele still works with non-power-of-2
-// TPB (stride 64 < 80, scan terminates after 7 passes instead of 6).
+// default maxComputeWorkgroupStorageSize = 16384.
 //
 // When n == 0 for this workgroup the kernel returns immediately at the
 // top.
 
-const TPB: u32 = 80u;
+const TPB: u32 = 64u;
 const NUM_SUB_WGS: u32 = {{ num_sub_wgs }}u;
 
 @group(0) @binding(0)
@@ -125,7 +122,7 @@ var<workgroup> wg_n: u32;
 var<workgroup> wg_sub_offset: u32;
 
 @compute
-@workgroup_size(80)
+@workgroup_size(64)
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
