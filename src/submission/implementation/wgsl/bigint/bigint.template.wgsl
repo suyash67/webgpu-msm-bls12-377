@@ -321,3 +321,180 @@ fn bigint_arith_shr1(x: ptr<function, BigInt>) {
     }
     (*x).limbs[NUM_WORDS - 1u] = ((*x).limbs[NUM_WORDS - 1u] >> 1u) | (sign_bit << top_bit_pos);
 }
+
+// === Jumpy safegcd helpers (Pornin) ===
+//
+// These helpers support the K=12 jumpy safegcd implementation in
+// fr_pow.template.wgsl. Each outer iteration of the algorithm runs K
+// inner divsteps on the LOW WORD_SIZE bits of f, g (cheap; just i32
+// ops), accumulates a 2x2 transformation matrix with entries bounded
+// by 2^K, then applies that matrix to the full 260-bit f, g, u, v via
+// the helpers below.
+//
+// The matrix entries are signed integers in [-2^K, 2^K]. For K=12 they
+// fit in i16; we use i32 for arithmetic headroom.
+
+// Sign-extend a WORD_SIZE-bit limb (bit (WORD_SIZE-1) is sign) to i32.
+// Used to read the topmost limb of a signed BigInt for multi-limb
+// signed multiplication.
+fn bigint_sign_extend_limb(x: u32) -> i32 {
+    let shift_u: u32 = 32u - WORD_SIZE;
+    return (i32(x) << shift_u) >> shift_u;
+}
+
+// out = (a * x + b * y) >> k, signed.
+//
+// a, b: 2's complement signed BigInts on NUM_WORDS·WORD_SIZE bits.
+// x, y: signed i32 with |x|, |y| <= 2^K (K = 12 for jumpy fr_inv).
+// k:    right-shift amount, 0 < k < WORD_SIZE.
+// out:  signed result, fits in NUM_WORDS·WORD_SIZE bits (algorithm
+//       invariant — Bernstein-Yang guarantees |new_f|, |new_g| <= p < 2^254
+//       after each outer iter).
+//
+// Implementation: accumulate a*x + b*y limb-by-limb into a phantom
+// (NUM_WORDS+1)-limb signed buffer (the top "phantom limb" tracked as
+// an i32 carry), then arithmetic shift right by k with sign propagation.
+//
+// Bound check (K=12, WORD_SIZE=13): per-limb product magnitude
+// 2^13 · 2^12 = 2^25; sum of two products + carry ≤ 2^26 + 2^13 < 2^27 —
+// fits comfortably in i32.
+fn bigint_signed_axby_shr_k(
+    a: ptr<function, BigInt>, x: i32,
+    b: ptr<function, BigInt>, y: i32,
+    k: u32,
+    out: ptr<function, BigInt>,
+) {
+    var acc: array<u32, NUM_WORDS>;
+    var carry: i32 = 0i;
+
+    // Limbs 0..NUM_WORDS-2: unsigned 13-bit values, cast to i32 stays
+    // positive. No sign-extension needed.
+    for (var i: u32 = 0u; i < NUM_WORDS - 1u; i = i + 1u) {
+        let a_limb: i32 = i32((*a).limbs[i]);
+        let b_limb: i32 = i32((*b).limbs[i]);
+        let prod: i32 = a_limb * x + b_limb * y + carry;
+        acc[i] = u32(prod) & MASK;
+        carry = prod >> WORD_SIZE;  // i32 >> = arithmetic shift
+    }
+
+    // Top limb (index NUM_WORDS-1): bit (WORD_SIZE-1) is the sign bit
+    // of the full 260-bit a / b. Sign-extend to i32 before multiplying.
+    let a_top: i32 = bigint_sign_extend_limb((*a).limbs[NUM_WORDS - 1u]);
+    let b_top: i32 = bigint_sign_extend_limb((*b).limbs[NUM_WORDS - 1u]);
+    let top_prod: i32 = a_top * x + b_top * y + carry;
+    acc[NUM_WORDS - 1u] = u32(top_prod) & MASK;
+    carry = top_prod >> WORD_SIZE;
+
+    // Right-shift the 21-limb signed value (acc[0..19] + `carry` as
+    // phantom limb 20) by k, with sign-extension into the new top limb.
+    let bot_shift: u32 = WORD_SIZE - k;
+    let lo_mask: u32 = (1u << k) - 1u;
+    for (var i: u32 = 0u; i < NUM_WORDS - 1u; i = i + 1u) {
+        (*out).limbs[i] = (acc[i] >> k) | ((acc[i + 1u] & lo_mask) << bot_shift);
+    }
+    // For the new top limb, the high k bits come from the low k bits of
+    // `carry`. carry is i32; u32(carry) gives 2's complement bit pattern
+    // (same low bits for both signs), so the masked low k bits feed
+    // correctly into the result's sign region.
+    (*out).limbs[NUM_WORDS - 1u] = (acc[NUM_WORDS - 1u] >> k) | ((u32(carry) & lo_mask) << bot_shift);
+}
+
+// out = halve_mod_p((a * x + b * y), k) — equivalent to
+// (a · x + b · y) · 2^(-k) mod p, returned in canonical [0, p).
+//
+// a, b: in [0, p), canonical (positive, so their top limb's bit
+//       (WORD_SIZE-1) is 0 since p < 2^254 < 2^(NUM_WORDS·WORD_SIZE - 6)).
+// x, y: signed i32, |x|, |y| <= 2^K.
+// p:    modulus, in canonical form.
+// k:    halving exponent, 0 < k < WORD_SIZE.
+// out:  result in [0, p).
+//
+// Algorithm (generalized m-trick):
+//   1. Compute z = a · x + b · y as a 21-limb signed extended integer.
+//   2. Find m in [0, 2^k) with z + m·p ≡ 0 (mod 2^k):
+//        m ≡ -z · p^(-1) (mod 2^k)
+//      (low k bits of z suffice to compute m, since p^(-1) is precomputed
+//      as P_INV_MOD_2W).
+//   3. Add m·p to z (now divisible by 2^k).
+//   4. Arithmetic shift right by k.
+//   5. Normalize to [0, p) via conditional ±p additions/subtractions.
+//      Result before normalization is in [-3p, 3p] (worst case from
+//      magnitude bounds: |z| < 2 · p · 2^K, |m·p| < p · 2^K, sum < 3·p·2^K;
+//      /2^K gives < 3p).
+fn bigint_signed_axby_modp_halve_k(
+    a: ptr<function, BigInt>, x: i32,
+    b: ptr<function, BigInt>, y: i32,
+    p: ptr<function, BigInt>,
+    k: u32,
+    out: ptr<function, BigInt>,
+) {
+    // Step 1: z = a·x + b·y as 21-limb signed extended.
+    var acc: array<u32, NUM_WORDS>;
+    var carry: i32 = 0i;
+    for (var i: u32 = 0u; i < NUM_WORDS - 1u; i = i + 1u) {
+        let a_limb: i32 = i32((*a).limbs[i]);
+        let b_limb: i32 = i32((*b).limbs[i]);
+        let prod: i32 = a_limb * x + b_limb * y + carry;
+        acc[i] = u32(prod) & MASK;
+        carry = prod >> WORD_SIZE;
+    }
+    // a, b are in [0, p) so their top limbs are positive (sign bit 0);
+    // i32 cast gives positive value. Still call sign_extend_limb for
+    // uniformity (it's a no-op when bit (WORD_SIZE-1) is clear).
+    let a_top: i32 = bigint_sign_extend_limb((*a).limbs[NUM_WORDS - 1u]);
+    let b_top: i32 = bigint_sign_extend_limb((*b).limbs[NUM_WORDS - 1u]);
+    let top_prod: i32 = a_top * x + b_top * y + carry;
+    acc[NUM_WORDS - 1u] = u32(top_prod) & MASK;
+    carry = top_prod >> WORD_SIZE;
+
+    // Step 2: m-trick. m ≡ -(low k bits of z) · p^(-1) (mod 2^k).
+    let mask: u32 = (1u << k) - 1u;
+    let lo_k: u32 = acc[0] & mask;
+    let neg_lo: u32 = ((mask + 1u) - lo_k) & mask;
+    let m: u32 = (neg_lo * P_INV_MOD_2W) & mask;
+
+    // Step 3: add m·p to acc limb-by-limb. m·p has at most NUM_WORDS
+    // limbs (m < 2^k < 2^WORD_SIZE), so we iterate NUM_WORDS times and
+    // capture the overflow in `mp_carry`.
+    var mp_carry: u32 = 0u;
+    for (var i: u32 = 0u; i < NUM_WORDS; i = i + 1u) {
+        let v: u32 = acc[i] + (*p).limbs[i] * m + mp_carry;
+        acc[i] = v & MASK;
+        mp_carry = v >> WORD_SIZE;
+    }
+    // mp_carry is u32 (always non-negative); add to signed `carry`.
+    let new_carry: i32 = carry + i32(mp_carry);
+
+    // Step 4: arith shift right by k. Result has NUM_WORDS limbs of
+    // WORD_SIZE bits each, with sign coming from the low k bits of
+    // `new_carry`.
+    let bot_shift: u32 = WORD_SIZE - k;
+    let lo_mask: u32 = (1u << k) - 1u;
+    for (var i: u32 = 0u; i < NUM_WORDS - 1u; i = i + 1u) {
+        (*out).limbs[i] = (acc[i] >> k) | ((acc[i + 1u] & lo_mask) << bot_shift);
+    }
+    (*out).limbs[NUM_WORDS - 1u] = (acc[NUM_WORDS - 1u] >> k) | ((u32(new_carry) & lo_mask) << bot_shift);
+
+    // Step 5: normalize to [0, p). The pre-normalize value is in [-3p, 3p]
+    // (see bound analysis in header), so up to 3 +p / 3 -p operations
+    // suffice. We loop up to 4 times each direction for safety; the
+    // `break` exits as soon as the value lands in [0, p).
+    for (var i: u32 = 0u; i < 4u; i = i + 1u) {
+        if (bigint_is_neg_2c(out)) {
+            var tmp: BigInt;
+            let _c = bigint_add(out, p, &tmp);
+            *out = tmp;
+        } else {
+            break;
+        }
+    }
+    for (var i: u32 = 0u; i < 4u; i = i + 1u) {
+        if (bigint_gte(out, p)) {
+            var tmp: BigInt;
+            let _b = bigint_sub(out, p, &tmp);
+            *out = tmp;
+        } else {
+            break;
+        }
+    }
+}

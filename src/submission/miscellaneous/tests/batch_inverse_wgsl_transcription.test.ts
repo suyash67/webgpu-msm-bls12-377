@@ -57,44 +57,36 @@ const frPow = (base: bigint, exp: bigint): bigint => {
   return result;
 };
 
-// fr_inv(a) — line-for-line CPU mirror of the Bernstein-Yang safegcd
-// implementation in fr_pow.template.wgsl.
+// fr_inv(a) — line-for-line CPU mirror of Pornin's jumpy safegcd in
+// fr_pow.template.wgsl.
 //
-// Operates in NATIVE form. The WGSL kernel works in Montgomery form,
-// but the encoding is an isomorphism so any algorithm correct in native
-// form is correct in Montgomery form (the WGSL version handles encoding
-// via a final montgomery_product against R^3 mod p).
+// Operates in NATIVE form. The WGSL kernel works in Montgomery form, but
+// the encoding is an isomorphism so any algorithm correct in native form
+// is correct in Montgomery form (the WGSL converts back via mont_product
+// against R^3 mod p).
 //
-// Each iteration is one of three uniform paths matching the WGSL:
+// === Algorithm shape (must match WGSL) ===
 //
-//   SWAP   (delta > 0 && g_low == 1):
-//     (delta, f, g) ← (1 - delta, g, (g - f) / 2)
-//     (v, r) ← (r, halveKModP(r - v))
+// Per outer iter:
+//   1. Extract low WORD_SIZE bits of f, g as i32 approximations.
+//   2. Run K=12 INNER divsteps on (f_inner, g_inner, delta_inner),
+//      accumulating unscaled matrix [[u00, u01], [u10, u11]] with
+//      entries bounded by 2^K.
+//   3. Apply matrix to (f, g): new_f = (u00*f + u01*g) >> K, signed.
+//      Same for new_g. (JS bigint >> is arithmetic shift / floor div.)
+//   4. Apply matrix mod p to (u, v) via the generalised m-trick.
+//      Both terms in [0, p) initially; sum can be signed up to ±2·p·2^K.
+//      halveKModP handles the /2^K via m·p adjustment.
 //
-//   ADD    (g_low == 1, no swap):
-//     (delta, g) ← (delta + 1, (g + f) / 2)
-//     r ← halveKModP(r + v)
-//
-//   HALVE  (g_low == 0):
-//     (delta, g) ← (delta + 1, g / 2)
-//     r ← halveKModP(r)
-//
-// On convergence (g === 0n): a^(-1) ≡ sign(f) · v (mod p).
-//
-// JS bigint arithmetic is signed and arbitrary-precision, so the 2's
-// complement bookkeeping the WGSL needs (sign bit, arithmetic shr1)
-// is implicit here. We rely on:
-//   - bigint & 1n returns 1 for odd (incl. negative odd) values.
-//   - bigint / 2n on EVEN values is exact (matches WGSL arith_shr1).
-//     We never halve an odd value (by algorithmic invariant), so the
-//     truncate-vs-floor difference doesn't bite.
+// On convergence (g === 0n): a^(-1) ≡ sign(f) · u (mod p).
 const WORD_SIZE = 13;
+const JUMPY_K = 12;
+const JUMPY_K_BIG = BigInt(JUMPY_K);
+const JUMPY_MAX_OUTER = 70;
 const TWO_POW_WORD_SIZE = 1n << BigInt(WORD_SIZE);
 const WORD_MASK = TWO_POW_WORD_SIZE - 1n;
 
-// p^(-1) mod 2^WORD_SIZE via Hensel lifting. Same algorithm as
-// `compute_mod_inverse_pow2` in implementation/cuzk/utils.ts. Used by
-// halveKModP for the m-trick.
+// p^(-1) mod 2^WORD_SIZE via Hensel lifting. Used by halveKModP.
 const computePInvMod2w = (p: bigint, bits: number): bigint => {
   const mod = BigInt(1) << BigInt(bits);
   const mask = mod - BigInt(1);
@@ -106,9 +98,8 @@ const computePInvMod2w = (p: bigint, bits: number): bigint => {
 };
 const P_INV_MOD_2W = computePInvMod2w(BN254_BASE_FIELD, WORD_SIZE);
 
-// Halve x mod p by 2^k in one step using the m-trick. Mirrors
-// `bigint_halve_k_mod_p` in bigint.template.wgsl. k must satisfy
-// 0 < k <= WORD_SIZE; x in [0, p).
+// Halve x mod p by 2^k via the m-trick. Mirrors WGSL
+// `bigint_halve_k_mod_p` for the simple case where x is in [0, p).
 const halveKModP = (x: bigint, p: bigint, k: number): bigint => {
   const mask = (1n << BigInt(k)) - 1n;
   const lo = x & mask;
@@ -117,43 +108,100 @@ const halveKModP = (x: bigint, p: bigint, k: number): bigint => {
   return (x + m * p) >> BigInt(k);
 };
 
+// (a * x + b * y) / 2^k mod p, where x, y are signed i32 (|·| ≤ 2^K)
+// and a, b are in [0, p). Mirrors WGSL `bigint_signed_axby_modp_halve_k`.
+// Result returned canonical in [0, p).
+const signedAxbyModpHalveK = (
+  a: bigint, x: number, b: bigint, y: number, p: bigint, k: number,
+): bigint => {
+  // Compute the (possibly negative) full sum.
+  const sum = a * BigInt(x) + b * BigInt(y);
+  // m-trick: m ≡ -(sum) * p^(-1) (mod 2^k). Low k bits of sum suffice.
+  // For negative sum, JS bigint & gives 2's-complement low bits.
+  const mask = (1n << BigInt(k)) - 1n;
+  const lo = sum & mask;
+  const negLo = (mask + 1n - lo) & mask;
+  const m = (negLo * P_INV_MOD_2W) & mask;
+  // Add m*p (always non-negative) then shift right k (arith).
+  const shifted = (sum + m * p) >> BigInt(k);
+  // Normalize to [0, p).
+  return ((shifted % p) + p) % p;
+};
+
+// Inner divsteps loop. Mirrors WGSL inner loop in fr_inv.
+const innerDivsteps = (
+  f_in: number, g_in: number, delta_in: number,
+): { delta: number; u00: number; u01: number; u10: number; u11: number } => {
+  let u00 = 1, u01 = 0, u10 = 0, u11 = 1;
+  let delta = delta_in;
+  let f = f_in | 0;
+  let g = g_in | 0;
+  for (let i = 0; i < JUMPY_K; i++) {
+    const g_low = g & 1;
+    const take_swap = delta > 0 && g_low === 1;
+    if (take_swap) {
+      const new_u00 = u10 * 2;
+      const new_u01 = u11 * 2;
+      const new_u10 = u10 - u00;
+      const new_u11 = u11 - u01;
+      u00 = new_u00; u01 = new_u01;
+      u10 = new_u10; u11 = new_u11;
+      const new_f = g;
+      g = (g - f) | 0;
+      f = new_f;
+      delta = 1 - delta;
+    } else if (g_low === 1) {
+      u10 = (u00 + u10) | 0;
+      u11 = (u01 + u11) | 0;
+      u00 = u00 * 2;
+      u01 = u01 * 2;
+      g = (g + f) | 0;
+      delta = delta + 1;
+    } else {
+      u00 = u00 * 2;
+      u01 = u01 * 2;
+      delta = delta + 1;
+    }
+    g = g >> 1; // arithmetic i32 shift right
+  }
+  return { delta, u00, u01, u10, u11 };
+};
+
 const frInv = (a: bigint): bigint => {
   const p = BN254_BASE_FIELD;
   let f = p;
-  let g = ((a % p) + p) % p;  // canonical [0, p)
-  let v = 0n;
-  let r = 1n;
+  let g = ((a % p) + p) % p;
+  let u = 0n;
+  let v = 1n;
   let delta = 1;
-  for (let iter = 0; iter < 750; iter++) {
+  for (let outer = 0; outer < JUMPY_MAX_OUTER; outer++) {
     if (g === 0n) {
-      // f = ±gcd(p, a) = ±1. a^(-1) ≡ sign(f) · v (mod p).
-      const inv = f < 0n ? (p - v) % p : v;
-      return ((inv % p) + p) % p;
+      // f = ±1. a^(-1) ≡ sign(f) · u (mod p).
+      const inv = f < 0n ? ((p - ((u % p) + p) % p) % p) : ((u % p) + p) % p;
+      return inv;
     }
-    const gLow = Number(g & 1n);
-    const takeSwap = delta > 0 && gLow === 1;
-    if (takeSwap) {
-      const newF = g;
-      const newG = (g - f) / 2n;       // exact: g, f both odd → diff even
-      const newDelta = 1 - delta;
-      const newV = r;
-      const newR = halveKModP(((r - v) % p + p) % p, p, 1);
-      f = newF;
-      g = newG;
-      delta = newDelta;
-      v = newV;
-      r = newR;
-    } else if (gLow === 1) {
-      g = (g + f) / 2n;                // exact: f, g both odd → sum even
-      delta = delta + 1;
-      r = halveKModP((r + v) % p, p, 1);
-    } else {
-      g = g / 2n;                       // exact: g even
-      delta = delta + 1;
-      r = halveKModP(r, p, 1);
-    }
+    // Approximation: low WORD_SIZE bits of f, g as i32. (For JS Number,
+    // these are positive 0..2^13-1 from `f & WORD_MASK`; the inner loop
+    // only depends on low-bit evolution and delta, both correctly
+    // preserved through K iterations.)
+    const f_inner = Number(f & WORD_MASK);
+    const g_inner = Number(g & WORD_MASK);
+    const { delta: new_delta, u00, u01, u10, u11 } = innerDivsteps(
+      f_inner, g_inner, delta,
+    );
+    // Apply matrix to (f, g). Divisibility by 2^K guaranteed by algorithm.
+    const new_f_un = BigInt(u00) * f + BigInt(u01) * g;
+    const new_g_un = BigInt(u10) * f + BigInt(u11) * g;
+    f = new_f_un >> JUMPY_K_BIG;
+    g = new_g_un >> JUMPY_K_BIG;
+    // Apply matrix mod p to (u, v) with /2^K via the m-trick.
+    const new_u = signedAxbyModpHalveK(u, u00, v, u01, p, JUMPY_K);
+    const new_v = signedAxbyModpHalveK(u, u10, v, u11, p, JUMPY_K);
+    u = new_u;
+    v = new_v;
+    delta = new_delta;
   }
-  throw new Error("frInv: did not converge");
+  throw new Error("frInv (jumpy): did not converge");
 };
 
 // ---- transcribed from batch_inverse.template.wgsl ----
